@@ -47,6 +47,27 @@ class PlanarPreviewTests(unittest.TestCase):
         self.assertTrue(result.reciprocal)
         reciprocal.assert_called_once()
 
+    def test_non_reciprocal_weak_candidate_is_marked_weak(self):
+        forward = (0.3, -0.4, 0.0, 0.2)
+        centers = ((0.0, 0.0, 0.3), (0.5, 0.0, 0.3))
+
+        def raw(source, target, *, robot_centers=None, review_seeds=None,
+                diagnostics=None):
+            if diagnostics is not None:
+                diagnostics["weak_poses"] = (forward,)
+            return (forward,)
+
+        with patch.object(lm, "_estimate_planar_candidates_raw", side_effect=raw), \
+                patch.object(lm, "_reciprocal_multi_candidate", return_value=None), \
+                patch.object(lm, "_unstable_visibility_singleton", return_value=False), \
+                patch("lidar_relief.suggest", return_value=(forward,)):
+            result = lm.estimate_planar_preview(
+                np.zeros((1, 3)), np.ones((1, 3)), robot_centers=centers)
+
+        self.assertEqual(result.poses, (forward,))
+        self.assertFalse(result.reciprocal)
+        self.assertEqual(result.weak_poses, (forward,))
+
     def test_reciprocal_coarse_candidate_is_marked_for_user_confirmation(self):
         forward = (0.3, -0.4, 0.0, 0.2)
         centers = ((0.0, 0.0, 0.3), (0.5, 0.0, 0.3))

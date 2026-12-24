@@ -1638,6 +1638,7 @@ class PlanarPosePreview:
     provisional: bool = False
     reason: str = ""
     reciprocal: bool = False
+    weak_poses: tuple[tuple[float, float, float, float], ...] = ()
 
 
 def estimate_planar_preview(source_points, target_points, *, robot_centers=None) -> PlanarPosePreview:
@@ -1746,8 +1747,8 @@ def _estimate_pair(source_points, target_points, centers, *, review):
             if diagnostics is not None else set()
         if candidates[0] in reciprocal_poses:
             reciprocal = True
+    weak = set(diagnostics.get("weak_poses", ())) if diagnostics is not None else set()
     if review and not reciprocal and centers is not None and candidates:
-        weak = set(diagnostics.get("weak_poses", ())) if diagnostics is not None else set()
         if len(candidates) > 1 or any(pose in weak for pose in candidates):
             selected = _reciprocal_multi_candidate(source, target, centers, candidates)
             if selected is not None:
@@ -1769,7 +1770,9 @@ def _estimate_pair(source_points, target_points, centers, *, review):
         if _unstable_visibility_singleton(source, target, candidates[0], centers,
                                          _estimate_planar_candidates_raw, conflicting=conflict):
             return PlanarPosePreview(tuple(conflict or ()), bool(conflict), "unstable_singleton")
-    return PlanarPosePreview(candidates, reciprocal=reciprocal)
+    weak_poses = tuple(pose for pose in candidates if pose in weak)
+    return PlanarPosePreview(
+        candidates, reciprocal=reciprocal, weak_poses=weak_poses)
 
 
 def _reviewable_raised_fits(source, target, centers, poses):

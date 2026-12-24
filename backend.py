@@ -1527,6 +1527,7 @@ class RobotManager(QObject):
         state["formation_spec"] = spec
         state["formation_revision"] = revision
         state["formation_result"] = None
+        state["formation_target_locked"] = False
         state["input"] = None
         logger.info(
             "主界面队形已写入 hold=%s revision=%d mode=%s spec=%r",
@@ -1876,6 +1877,7 @@ class RobotManager(QObject):
                 "formation_spec": formation,
                 "formation_revision": 0,
                 "formation_result": None,
+                "formation_target_locked": False,
                 "formation_avoidance_disabled": set(),
             }
             if calibration is not None:
@@ -2053,7 +2055,8 @@ class RobotManager(QObject):
     def _auto_correction_allowed(self, state):
         """Whether an idle, still-calibrated hold may consume passive LiDAR data."""
         if (self._manual_hold_state is not state or state.get("paused")
-                or state.get("formation_spec") is not None):
+                or state.get("formation_spec") is not None
+                or state.get("formation_target_locked")):
             return False
         control = state.get("input")
         if control is not None and time.monotonic() - control[0] <= 0.35:
@@ -2199,6 +2202,11 @@ class RobotManager(QObject):
                         leader, rid, preview.provisional, len(preview.poses), len(plausible))
                     return
                 pose = plausible[0]
+                if pose in preview.weak_poses:
+                    logger.info(
+                        "主界面相对位置自动修正跳过 reference=%s device=%s reason=weak_candidate",
+                        leader, rid)
+                    return
                 if len(preview.poses) > 1:
                     logger.info(
                         "主界面相对位置自动修正按当前标定消歧 reference=%s device=%s "
@@ -2649,6 +2657,7 @@ class RobotManager(QObject):
                     state["formation_spec"] = None
                     state["formation_revision"] = formation_revision + 1
                     state["formation_result"] = "aligned"
+                    state["formation_target_locked"] = True
                     active_formation_revision = None
                     active_formation_slots = {}
                     formation_best = None
@@ -2669,8 +2678,14 @@ class RobotManager(QObject):
                     logger.info(
                         "主界面队形退出，恢复普通相对位置修正 reference=%s result=aligned",
                         leader)
+                    logger.info(
+                        "主界面队形锁定保持基准 reference=%s "
+                        "purpose=suppress_background_auto_correction",
+                        leader)
                     self.relative_position_status.emit(
-                        state["hold_id"], _t("自动摆正完成，已建立新的队形。"))
+                        state["hold_id"], _t(
+                            "自动摆正完成，已建立新的队形；后台点云自动修正已暂停，"
+                            "重新开始保持后恢复。"))
                     continue
                 metric = maximum_distance + 0.3 * maximum_yaw
                 moved = any(
