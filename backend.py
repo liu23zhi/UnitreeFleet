@@ -2368,6 +2368,9 @@ class RobotManager(QObject):
                 active_formation_slots = {}
                 formation_waiting = False
                 await set_formation_avoidance(False)
+                logger.info(
+                    "主界面队形退出，恢复普通相对位置修正 reference=%s result=input_cancelled",
+                    leader)
                 self.relative_position_status.emit(
                     state["hold_id"],
                     _t("手动输入优先，已取消自动摆正；保持基准将更新为当前站位。"))
@@ -2446,6 +2449,9 @@ class RobotManager(QObject):
                         for rid, slot in active_formation_slots.items()
                     }
                     logger.info(
+                        "主界面队形接管控制 reference=%s：普通相对位置修正已暂停",
+                        leader)
+                    logger.info(
                         "主界面队形自动调整开始 reference=%s mode=%s slots=%s "
                         "max_distance_m=%.2f max_yaw_deg=%.1f reference_pose=%s "
                         "initial=%s",
@@ -2454,7 +2460,8 @@ class RobotManager(QObject):
                         tuple(round(float(value), 3) for value in reference_now),
                         formation_state_summary(poses_now, initial_targets))
                     self.relative_position_status.emit(
-                        state["hold_id"], _t("正在按队形自动调整，机器人会低速移动。"))
+                        state["hold_id"],
+                        _t("正在按队形自动调整（相对位置保持的普通修正已暂停），机器人会低速移动。"))
                     idle_since = None
                     idle_poses = None
                 recovery = [robot for robot in state["robots"] if robot.needs_recovery]
@@ -2520,6 +2527,9 @@ class RobotManager(QObject):
                         {rid: tuple(round(float(value), 3) for value in command)
                          for rid, command in formation_commands.items()})
                     formation_commands = {}
+                    logger.info(
+                        "主界面队形退出，恢复普通相对位置修正 reference=%s result=aligned",
+                        leader)
                     self.relative_position_status.emit(
                         state["hold_id"], _t("自动摆正完成，已建立新的队形。"))
                     continue
@@ -2555,6 +2565,9 @@ class RobotManager(QObject):
                         {rid: tuple(round(float(value), 3) for value in command)
                          for rid, command in formation_commands.items()})
                     formation_commands = {}
+                    logger.info(
+                        "主界面队形退出，恢复普通相对位置修正 reference=%s result=%s",
+                        leader, "stalled" if stalled else "timeout")
                     self.relative_position_status.emit(
                         state["hold_id"],
                         _t("自动摆正未完成：已持续发送运动指令但设备未产生有效位移，请检查路径障碍或设备避障；已按当前站位重建保持基准。" if stalled
@@ -2604,6 +2617,10 @@ class RobotManager(QObject):
                         raise RuntimeError(_t("控制任务已取消或连接已变化"))
                 continue
             if formation is None:
+                if active_formation_revision is not None:
+                    logger.info(
+                        "主界面队形退出，恢复普通相对位置修正 reference=%s result=cancelled",
+                        leader)
                 active_formation_revision = None
                 active_formation_slots = {}
                 formation_best = None

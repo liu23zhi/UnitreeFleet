@@ -209,9 +209,12 @@ class FormationAlignmentTests(unittest.TestCase):
                 follower=(0.0, -0.5, 0.0)))
         text = "\n".join(captured.output)
         self.assertIn("主界面队形自动调整开始", text)
+        self.assertIn("主界面队形接管控制", text)
+        self.assertIn("普通相对位置修正已暂停", text)
         self.assertIn("主界面队形跟踪", text)
         self.assertIn("followers=", text)
         self.assertIn("主界面队形自动调整完成", text)
+        self.assertIn("主界面队形退出，恢复普通相对位置修正", text)
         self.assertIn("last_commands=", text)
 
     def test_formation_waits_for_running_auto_correction_before_moving(self):
