@@ -83,6 +83,12 @@ class RecentLivePointCloudTests(unittest.TestCase):
         self.assertLess(math.hypot(*offset[:2]), 1.5)
 
         self.assertIsNone(refine_planar_candidate(source, target, forward[0]))
+        preserved = refine_planar_candidate(
+            source, target, forward[0], allow_unverified_seed=True)
+        self.assertIsNotNone(preserved)
+        self.assertFalse(preserved.constrained)
+        self.assertTrue(preserved.preserved_seed)
+        self.assertEqual(preserved.pose, forward[0])
         refined = refine_planar_candidate(
             source, target, forward[0], reciprocal_verified=True)
         self.assertIsNotNone(refined)

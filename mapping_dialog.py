@@ -1301,6 +1301,8 @@ class MappingDialog(QDialog):
             solver = refine_planar_candidate
             if self._pair_reciprocal:
                 solver = partial(solver, reciprocal_verified=True)
+            else:
+                solver = partial(solver, allow_unverified_seed=True)
         elif seed_kind == "markers":
             source_marks = tuple(self._landmarks[pair[::-1]])
             target_marks = tuple(self._landmarks[pair])
@@ -1463,11 +1465,13 @@ class MappingDialog(QDialog):
             result = future.result()
             if kind in ("pair", "refine"):
                 constrained = False
+                preserved_seed = False
                 reciprocal = kind == "pair" and bool(getattr(result, "reciprocal", False))
                 preserve_reciprocal = (
                     kind == "refine" and seed_kind == "candidate" and self._pair_reciprocal)
                 if seed_kind == "candidate" and result is not None:
                     constrained = result.constrained
+                    preserved_seed = bool(getattr(result, "preserved_seed", False))
                     result = result.pose
                 provisional = kind == "pair" and result.provisional
                 reason = result.reason if kind == "pair" else ""
@@ -1479,7 +1483,9 @@ class MappingDialog(QDialog):
                         logger.info("pointcloud_alignment_rejected attempt=%s reason=overlapping_bodies", attempt)
                         poses = separated
                 self._archive_pair_attempt(kind, context, attempt, seed, seed_kind, poses,
-                                           constrained=constrained, provisional=provisional, reason=reason)
+                                           constrained=constrained,
+                                           preserved_seed=preserved_seed,
+                                           provisional=provisional, reason=reason)
                 if self._calibration_connection_changed(context):
                     self._set_pair_options()
                     self._status.setText(tr("设备连接已变化，请重新预览并配准"))
@@ -1511,10 +1517,15 @@ class MappingDialog(QDialog):
                         self._status.setText(tr(
                             "已精配准匹配稳定的方向，弱约束方向保留估算值。请对比点云后确认本组配准。"))
                     elif kind == "refine":
-                        self._status.setText(
-                            tr("已通过双向互逆验证，弱约束方向保留估算值。请对比点云后确认本组配准。")
-                            if self._pair_reciprocal
-                            else tr("精配准已完成，等待确认本组配准"))
+                        if self._pair_reciprocal:
+                            self._status.setText(
+                                tr("已通过双向互逆验证，弱约束方向保留估算值。请对比点云后确认本组配准。"))
+                        elif preserved_seed:
+                            self._status.setText(
+                                tr("精配准约束不足，已保留所选候选；请检查叠加图后确认本组配准。"))
+                        else:
+                            self._status.setText(
+                                tr("精配准已完成，等待确认本组配准"))
                     else:
                         offset = self._pair_center_offset(context, pose)
                         if offset is None:
@@ -1570,7 +1581,7 @@ class MappingDialog(QDialog):
         return True
 
     def _archive_pair_attempt(self, kind, pair, attempt, seed, seed_kind, poses, *, constrained=False,
-                              provisional=False, reason=""):
+                              preserved_seed=False, provisional=False, reason=""):
         target, source = pair
         clouds = {}
         transforms = {}
@@ -1582,6 +1593,7 @@ class MappingDialog(QDialog):
             f"{kind}-{attempt}", clouds,
             dict(reference=target, source=source, seed=seed, seed_kind=seed_kind,
                  candidates=poses, refinement_constrained=constrained,
+                 refinement_preserved_seed=preserved_seed,
                  provisional=provisional, preview_reason=reason,
                  preceding_preview_reason=self._pair_preview_reason if kind == "refine" else "",
                  devices=self._cloud_summary(pair),

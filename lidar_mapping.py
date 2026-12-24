@@ -664,17 +664,22 @@ def refine_planar_alignment(
 class PlanarRegistration:
     pose: tuple[float, float, float, float]
     constrained: bool
+    preserved_seed: bool = False
 
 
 def refine_planar_candidate(source_points, target_points, initial_pose,
-                            *, reciprocal_verified=False) -> PlanarRegistration | None:
+                            *, reciprocal_verified=False,
+                            allow_unverified_seed=False) -> PlanarRegistration | None:
     """Refine a selected coarse pose, retaining any poorly observed component.
 
     A reciprocal-verified candidate already passed an independent reverse
-    search. If the shared surfaces cannot supply a second planar axis for
-    refinement, keep that verified seed instead of reporting a failed refine.
+    search. A candidate explicitly selected by the operator may also be kept
+    when the shared surfaces cannot supply a second planar axis; that fallback
+    is marked ``preserved_seed`` so the dialog can require a visual check
+    instead of presenting it as a completed geometric refinement.
     """
-    if not reciprocal_verified:
+    retain_seed = reciprocal_verified or allow_unverified_seed
+    if not retain_seed:
         return _refine_planar_alignment(
             source_points, target_points, initial_pose, allow_weak_axis=True)
     reasons = []
@@ -688,10 +693,13 @@ def refine_planar_candidate(source_points, target_points, initial_pose,
         if seed.size == 4 and np.isfinite(seed).all():
             pose = (float(seed[0]), float(seed[1]), float(seed[2]),
                     math.remainder(float(seed[3]), math.tau))
+            fallback = ("reciprocal_verified_pose" if reciprocal_verified
+                        else "selected_candidate_pose")
             logger.info(
-                "点云候选复核 attempt=%s fallback=reciprocal_verified_pose pose=%s",
-                registration_attempt.get(), pose)
-            return PlanarRegistration(pose, False)
+                "点云候选复核 attempt=%s fallback=%s pose=%s",
+                registration_attempt.get(), fallback, pose)
+            return PlanarRegistration(
+                pose, False, preserved_seed=allow_unverified_seed and not reciprocal_verified)
     return None
 
 

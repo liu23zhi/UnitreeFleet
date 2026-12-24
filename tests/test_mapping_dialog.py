@@ -806,6 +806,32 @@ class MappingDialogTests(unittest.TestCase):
         dialog._confirm_pair_btn.click()
         self.assertEqual(dialog._pair_edges[("a", "b")], poses[1])
 
+    def test_selected_weak_candidate_is_preserved_for_manual_confirmation(self):
+        for robot_id, name in (("a", "设备甲"), ("b", "设备乙")):
+            self._add_mock_robot(robot_id, name)
+            self.dialog._target_rows[robot_id][0].setChecked(True)
+        dialog = self.dialog
+        dialog._capture_maps = {
+            rid: PointCloudMap(points=[(0, 0, 0), (1, 0, 0.1)]) for rid in ("a", "b")
+        }
+        for cloud in dialog._capture_maps.values():
+            cloud.coordinate_frame = "odom"
+            cloud.capture_metadata = {"last": {"robot_center": (0.0, 0.0, 0.0, 0.0)}}
+        pose = (0.4, 0.2, 0.0, 0.3)
+        dialog._set_pair_options(("a", "b"), (pose,), "weak-attempt", refined=False)
+        dialog._update_mark_views()
+        result = PlanarRegistration(pose, False, preserved_seed=True)
+        with patch("mapping_dialog.refine_planar_candidate",
+                   return_value=result) as refine:
+            dialog._compare_btn.click()
+            dialog._alignment_future.result(timeout=3)
+            dialog._poll_alignment()
+        self.assertTrue(refine.call_args.kwargs.get("allow_unverified_seed"))
+        self.assertIn("已保留所选候选", dialog._status.text())
+        self.assertIn("确认本组配准", dialog._status.text())
+        self.assertTrue(dialog._confirm_pair_btn.isEnabled())
+        self.assertFalse(dialog._pair_provisional)
+
     def test_provisional_preview_persists_without_confirming_or_authorizing_motion(self):
         self._prepare_motion_candidates()
         dialog = self.dialog
