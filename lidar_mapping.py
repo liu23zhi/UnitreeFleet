@@ -1659,7 +1659,10 @@ def _reciprocal_multi_candidate(source, target, centers, candidates):
 def _estimate_pair(source_points, target_points, centers, *, review):
     source, target = _as_points(source_points), _as_points(target_points)
     evidence = [] if review or centers is not None else None
+    diagnostics = {} if review else None
     kwargs = {"review_seeds": evidence} if evidence is not None else {}
+    if diagnostics is not None:
+        kwargs["diagnostics"] = diagnostics
     candidates = _estimate_planar_candidates_raw(
         source, target, robot_centers=centers, **kwargs)
     reciprocal = False
@@ -1668,11 +1671,13 @@ def _estimate_pair(source_points, target_points, centers, *, review):
         if promoted is not None:
             candidates = (promoted,)
             reciprocal = True
-    if review and not reciprocal and centers is not None and len(candidates) > 1:
-        selected = _reciprocal_multi_candidate(source, target, centers, candidates)
-        if selected is not None:
-            candidates = (selected,)
-            reciprocal = True
+    if review and not reciprocal and centers is not None and candidates:
+        weak = set(diagnostics.get("weak_poses", ())) if diagnostics is not None else set()
+        if len(candidates) > 1 or any(pose in weak for pose in candidates):
+            selected = _reciprocal_multi_candidate(source, target, centers, candidates)
+            if selected is not None:
+                candidates = (selected,)
+                reciprocal = True
     if not candidates:
         if review:
             return (PlanarPosePreview(tuple(evidence), True, "underconstrained") if evidence
@@ -1738,7 +1743,8 @@ def _reviewable_raised_fits(source, target, centers, poses):
     return [pose for _, pose in sorted(ranked, key=lambda item: -item[0])[:4]]
 
 
-def _estimate_planar_candidates_raw(full_source, full_target, *, robot_centers=None, review_seeds=None):
+def _estimate_planar_candidates_raw(full_source, full_target, *, robot_centers=None,
+                                    review_seeds=None, diagnostics=None):
     """Search already validated arrays without a recursive visibility check."""
     started = time.perf_counter()
     attempt = registration_attempt.get()
@@ -2137,7 +2143,17 @@ def _estimate_planar_candidates_raw(full_source, full_target, *, robot_centers=N
     if not candidates and review_seeds is not None:
         previews = _reviewable_raised_fits(source, target, robot_centers, underconstrained)
         review_seeds.extend(map(_inverse_planar_pose, previews) if swapped else previews)
-    return tuple(map(_inverse_planar_pose, candidates)) if swapped else tuple(candidates)
+    returned = tuple(map(_inverse_planar_pose, candidates)) if swapped else tuple(candidates)
+    if diagnostics is not None:
+        weak_keys = {tuple(float(value) for value in pose) for pose in coarse_distinct}
+        weak_poses = tuple(
+            pose for pose in candidates
+            if tuple(float(value) for value in pose) in weak_keys
+        )
+        if swapped:
+            weak_poses = tuple(map(_inverse_planar_pose, weak_poses))
+        diagnostics["weak_poses"] = weak_poses
+    return returned
 
 
 def go2_centers_separated(pose, source_center, target_center):

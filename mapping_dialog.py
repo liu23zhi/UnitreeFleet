@@ -15,7 +15,7 @@ from typing import Optional
 from uuid import uuid4
 
 import numpy as np
-from PyQt6.QtCore import QPoint, QSettings, QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, QRectF, QSettings, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -220,6 +220,53 @@ class GroundCloudCanvas(_PreviewSurface):
         point = self._points[nearest[np.argmin(depths[nearest])]]
         self.landmark_clicked.emit(*(float(value) for value in point))
 
+    def _origin_label_rects(self, origins):
+        """Place origin names around nearby markers without overlapping labels."""
+        metrics = self.fontMetrics()
+        height = metrics.height() + 4
+        min_x = self._height_scale_width + 2
+        max_x = self.width() - 2
+        max_y = self.height() - 2
+        marker_rects = [
+            QRectF(x - 12.0, y - 12.0, 24.0, 24.0)
+            for x, y, name in origins if name
+        ]
+        placed = []
+        result = []
+        for ox, oy, name in origins:
+            if not name:
+                result.append(None)
+                continue
+            width = metrics.horizontalAdvance(name) + 8
+            raw = (
+                QRectF(ox + 12, oy - 2 - height, width, height),
+                QRectF(ox + 12, oy + 4, width, height),
+                QRectF(ox - 12 - width, oy - 2 - height, width, height),
+                QRectF(ox - 12 - width, oy + 4, width, height),
+                QRectF(ox - width / 2.0, oy - 12 - height, width, height),
+                QRectF(ox - width / 2.0, oy + 13, width, height),
+            )
+            candidates = []
+            for rect in raw:
+                x = min(max(rect.x(), min_x), max(min_x, max_x - rect.width()))
+                y = min(max(rect.y(), 2.0), max(2.0, max_y - rect.height()))
+                candidates.append(QRectF(x, y, rect.width(), rect.height()))
+            chosen = next(
+                (rect for rect in candidates
+                 if not any(rect.intersects(other) for other in placed)
+                 and not any(rect.intersects(other) for other in marker_rects)),
+                None,
+            )
+            if chosen is None:
+                chosen = next(
+                    (rect for rect in candidates
+                     if not any(rect.intersects(other) for other in placed)),
+                    candidates[0],
+                )
+            placed.append(chosen)
+            result.append(chosen)
+        return result
+
     def paintEvent(self, event):
         if not len(self._points) and not len(self._overlay):
             return super().paintEvent(event)
@@ -248,19 +295,26 @@ class GroundCloudCanvas(_PreviewSurface):
             painter.drawText(text_x, y + 16, label)
 
         self._draw_height_scale(painter, height_range)
+        origin_pixels = []
         for index, (name, xyz, color) in enumerate(self._origins):
             origin = self._project([xyz], radius)[0][0]
             ox, oy = round(float(origin[0])), round(float(origin[1]))
+            origin_pixels.append((ox, oy, name))
             painter.setPen(QPen(QColor("#e6f7ff"), 1))
             painter.setBrush(QColor(color))
             painter.drawEllipse(QPoint(ox, oy), 5, 5)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor(color), 1))
             painter.drawEllipse(QPoint(ox, oy), 9 + 2 * index, 9 + 2 * index)
-            if name:
-                x = max(self._height_scale_width + 4,
-                        min(ox + 12, self.width() - painter.fontMetrics().horizontalAdvance(name) - 4))
-                painter.drawText(x, oy + (16 if index else -10), name)
+        for (name, _xyz, color), rect in zip(
+                self._origins, self._origin_label_rects(origin_pixels)):
+            if rect is None:
+                continue
+            painter.setPen(QPen(QColor(color), 1))
+            painter.setBrush(QColor(17, 17, 27, 220))
+            painter.drawRoundedRect(rect, 3.0, 3.0)
+            painter.setPen(QColor("#cdd6f4"))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, name)
         self._draw_orientation_axes(painter)
 
 
@@ -871,6 +925,10 @@ class MappingDialog(QDialog):
             self._calibration_connections = {rid: frame.connection for rid, (_, frame) in frames.items()}
             self._capture_maps = {
                 rid: self._snapshot_preview(latest, history.get(rid)) for rid, latest in frames.items()}
+            total_points = sum(point_map.point_count
+                               for point_map in self._capture_maps.values())
+            self._stats.setText(tr("已定格 {count} 台设备点云，共 {n} 点",
+                                   count=len(self._capture_maps), n=total_points))
             self._landmarks.clear()
             self._invalidate_alignment()
             self._calibration_archive = PointCloudArchive()

@@ -25,6 +25,49 @@ class PlanarPreviewTests(unittest.TestCase):
             self.assertTrue(np.isfinite(pose).all())
             self.assertTrue(lm.go2_centers_separated(pose, *centers))
 
+    def test_weak_single_candidate_is_reciprocal_verified(self):
+        forward = (0.3, -0.4, 0.0, 0.2)
+        centers = ((0.0, 0.0, 0.3), (0.5, 0.0, 0.3))
+
+        def raw(source, target, *, robot_centers=None, review_seeds=None,
+                diagnostics=None):
+            if diagnostics is not None:
+                diagnostics["weak_poses"] = (forward,)
+            return (forward,)
+
+        with patch.object(lm, "_estimate_planar_candidates_raw", side_effect=raw), \
+                patch.object(lm, "_reciprocal_multi_candidate",
+                             return_value=forward) as reciprocal, \
+                patch.object(lm, "_unstable_visibility_singleton", return_value=False), \
+                patch("lidar_relief.suggest", return_value=(forward,)):
+            result = lm.estimate_planar_preview(
+                np.zeros((1, 3)), np.ones((1, 3)), robot_centers=centers)
+
+        self.assertEqual(result.poses, (forward,))
+        self.assertTrue(result.reciprocal)
+        reciprocal.assert_called_once()
+
+    def test_constrained_single_candidate_does_not_rerun_reverse_check(self):
+        forward = (0.3, -0.4, 0.0, 0.2)
+        centers = ((0.0, 0.0, 0.3), (0.5, 0.0, 0.3))
+
+        def raw(source, target, *, robot_centers=None, review_seeds=None,
+                diagnostics=None):
+            if diagnostics is not None:
+                diagnostics["weak_poses"] = ()
+            return (forward,)
+
+        with patch.object(lm, "_estimate_planar_candidates_raw", side_effect=raw), \
+                patch.object(lm, "_reciprocal_multi_candidate") as reciprocal, \
+                patch.object(lm, "_unstable_visibility_singleton", return_value=False), \
+                patch("lidar_relief.suggest", return_value=(forward,)):
+            result = lm.estimate_planar_preview(
+                np.zeros((1, 3)), np.ones((1, 3)), robot_centers=centers)
+
+        self.assertEqual(result.poses, (forward,))
+        self.assertFalse(result.reciprocal)
+        reciprocal.assert_not_called()
+
     def test_floor_only_or_empty_has_no_metric_preview(self):
         rng = np.random.default_rng(502)
         floor = np.column_stack((rng.uniform(-2., 2., (600, 2)), np.zeros(600)))

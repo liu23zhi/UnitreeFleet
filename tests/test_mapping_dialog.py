@@ -242,6 +242,8 @@ class MappingDialogTests(unittest.TestCase):
             capture.assert_not_called()
         self.assertEqual(self.dialog._capture_maps["go2"].coordinate_frame, "odom")
         np.testing.assert_array_equal(self.dialog._capture_maps["go2"].snapshot(), points)
+        self.assertIn("已定格 1 台设备点云", self.dialog._stats.text())
+        self.assertIn("2 点", self.dialog._stats.text())
 
     def test_live_cloud_keeps_updating_after_left_drag_or_click(self):
         for rid in ("a", "b"):
@@ -440,6 +442,22 @@ class MappingDialogTests(unittest.TestCase):
         canvas.set_cloud(np.array([[1.0, 0.0, 0.0]]))
 
         self.assertEqual(canvas._origins, ())
+
+    def test_ground_cloud_origin_labels_do_not_overlap_when_centers_are_close(self):
+        canvas = GroundCloudCanvas()
+        canvas.resize(420, 260)
+        labels = canvas._origin_label_rects([
+            (120.0, 110.0, "机构的"),
+            (128.0, 114.0, "宇凡的（估算）"),
+        ])
+        self.assertEqual(len(labels), 2)
+        self.assertTrue(all(label is not None for label in labels))
+        self.assertFalse(labels[0].intersects(labels[1]))
+        for label in labels:
+            self.assertGreaterEqual(label.left(), canvas._height_scale_width + 2)
+            self.assertGreaterEqual(label.top(), 2)
+            self.assertLessEqual(label.right(), canvas.width() - 2)
+            self.assertLessEqual(label.bottom(), canvas.height() - 2)
 
     def test_mark_view_uses_captured_robot_body_center(self):
         self._add_mock_robot("go2-a", "设备甲")
