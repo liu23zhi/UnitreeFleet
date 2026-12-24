@@ -14,6 +14,7 @@ with patch("logging.handlers.RotatingFileHandler",
     from main_window import ControlPanel, LogPanel
 
 from test_relative_position_backend import _FakeRobot
+from formation_layout import FormationSlot
 
 
 class ManualHoldUiTests(unittest.TestCase):
@@ -176,6 +177,34 @@ class ManualHoldUiTests(unittest.TestCase):
         hold.assert_not_called()
         self.assertIs(self.panel._manual_hold_future, startup)
         startup.set_result("manual")
+
+    def test_dance_action_restores_pre_dance_formation_after_pause(self):
+        self.manager.set_ground_alignment("reference", self.transforms, self.frames)
+        self.panel._manual_hold_check.blockSignals(True)
+        self.panel._manual_hold_check.setChecked(True)
+        self.panel._manual_hold_check.blockSignals(False)
+        slots = {
+            "reference": FormationSlot(0.0, 0.0, 0.0),
+            "follower": FormationSlot(0.0, 0.8, 0.0),
+        }
+        with patch.object(self.manager, "manual_relative_slots", return_value=slots), \
+                patch.object(self.manager, "can_hold_manual_relative_position",
+                             return_value=True), \
+                patch.object(self.panel, "_start_manual_formation") as start:
+            self.panel._on_go2_action_requested(1022, "舞蹈1")
+            self.assertIsNotNone(self.panel._pending_dance_resume)
+            self.assertTrue(self.panel._dance_resume_timer.isActive())
+            self.panel._dance_resume_timer.stop()
+            self.panel._manual_hold_check.blockSignals(True)
+            self.panel._manual_hold_check.setChecked(False)
+            self.panel._manual_hold_check.blockSignals(False)
+            self.panel._resume_after_dance()
+        start.assert_called_once()
+        self.assertEqual(start.call_args.kwargs["layout"], {
+            "reference": (0.0, 0.0, 0.0),
+            "follower": (0.0, 0.8, 0.0),
+        })
+        self.assertIsNone(self.panel._pending_dance_resume)
 
     def test_manual_action_preemption_clears_hold_without_failure_message(self):
         self.panel._manual_hold_check.blockSignals(True)

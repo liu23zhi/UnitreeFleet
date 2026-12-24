@@ -50,7 +50,7 @@ from formation_dialog import FormationLayoutDialog
 from live_preview_panel import LivePreviewPanel
 from choreography import (ChoreoEditorDialog, ChoreoLibraryDialog,
                           ChoreoScript, RecordingSession, CHOREO_AUTO_DIR,
-                          _sanitize_filename)
+                          _sanitize_filename, get_sport_duration_ms)
 
 logger = logging.getLogger("unitree.ui")
 
@@ -1306,6 +1306,9 @@ class ActionButton(QPushButton):
 # Go2ControlTab
 # ──────────────────────────────────────────────────────────
 class Go2ControlTab(QWidget):
+    actionRequested = pyqtSignal(int, str)
+    actionsStopped = pyqtSignal()
+
     def __init__(self, manager: RobotManager, parent=None):
         super().__init__(parent)
         self._mgr       = manager
@@ -1328,9 +1331,11 @@ class Go2ControlTab(QWidget):
         self._mgr.log_user_action(
             f"Go2 动作 [{label}(api_id={api_id})]",
             f"目标={self._robot_ids}")
+        self.actionRequested.emit(api_id, label)
         self._mgr.send_sport_cmd(self._robot_ids, api_id)
 
     def _stop_actions(self):
+        self.actionsStopped.emit()
         self._mgr.stop_go2_actions(self._robot_ids)
 
     def _build_ui(self):
@@ -1800,6 +1805,10 @@ class ControlPanel(QWidget):
         self._pending_formation: Optional[str] = None
         self._manual_hold_future: Optional[Future] = None
         self._input_context = None
+        self._pending_dance_resume = None
+        self._dance_resume_timer = QTimer(self)
+        self._dance_resume_timer.setSingleShot(True)
+        self._dance_resume_timer.timeout.connect(self._resume_after_dance)
 
         # 100ms 定时器持续推送摇杆
         self._joystick_timer = QTimer(self)
@@ -1976,6 +1985,8 @@ class ControlPanel(QWidget):
         content_layout.addWidget(move_group)
         if robot_type == "go2":
             self._go2_tab = Go2ControlTab(self._mgr)
+            self._go2_tab.actionRequested.connect(self._on_go2_action_requested)
+            self._go2_tab.actionsStopped.connect(self._on_go2_actions_stopped)
             content_layout.addWidget(self._build_precision_group())
             content_layout.addWidget(self._go2_tab, 1)
         else:
@@ -2131,6 +2142,7 @@ class ControlPanel(QWidget):
                     enabled, self._robot_ids)
         self._stop_manual_hold_movement(stop_joystick=enabled)
         if enabled:
+            self._cancel_pending_dance_resume("hold_enabled")
             self._manual_hold_future = self._mgr.start_manual_relative_position_hold(self._robot_ids)
             self._manual_hold_status.setText(tr("正在等待所有 Go2 的有效位姿反馈…"))
         else:
@@ -2156,6 +2168,7 @@ class ControlPanel(QWidget):
         logger.info(
             "主界面校准变化，取消保持勾选 devices=%s was_checked=%s",
             self._robot_ids, self._manual_hold_check.isChecked())
+        self._cancel_pending_dance_resume("calibration_changed")
         self._manual_hold_check.setChecked(False)
         self._update_manual_hold_controls()
 
@@ -2177,11 +2190,93 @@ class ControlPanel(QWidget):
                     hold_id, message, self._manual_hold_check.isChecked())
         if hold_id == "manual" and self._manual_hold_check.isChecked():
             self._manual_hold_check.setChecked(False)
-            self._manual_hold_status.setText(message)
+            if self._pending_dance_resume is not None:
+                self._manual_hold_status.setText(tr(
+                    "舞蹈动作执行中，相对位置保持已暂停；完成后将自动恢复并返回原队形。"))
+            else:
+                self._manual_hold_status.setText(message)
+
+    def _cancel_pending_dance_resume(self, reason):
+        pending = self._pending_dance_resume
+        if pending is None:
+            return
+        self._pending_dance_resume = None
+        self._dance_resume_timer.stop()
+        logger.info("取消舞蹈后自动恢复保持 reason=%s devices=%s",
+                    reason, pending.get("ids"))
+
+    def _on_go2_actions_stopped(self):
+        self._cancel_pending_dance_resume("stop_actions")
+
+    def _on_go2_action_requested(self, api_id, label):
+        dance_ids = {aid for aid, _name in GO2_ACTIONS.get("舞蹈动作", ())}
+        if api_id not in dance_ids:
+            self._cancel_pending_dance_resume(f"action:{label}")
+            return
+        delay_ms = get_sport_duration_ms(api_id) + 1500
+        pending = self._pending_dance_resume
+        if pending is not None:
+            pending["api_id"], pending["label"] = api_id, label
+            self._dance_resume_timer.start(delay_ms)
+            logger.info("舞蹈动作接续，重置自动恢复计时 api_id=%s devices=%s delay_ms=%s",
+                        api_id, pending["ids"], delay_ms)
+            return
+        if not hasattr(self, "_manual_hold_check") or not self._manual_hold_check.isChecked():
+            return
+        if self._hold_is_starting():
+            logger.info("舞蹈开始时保持任务仍在启动，跳过自动恢复 api_id=%s", api_id)
+            return
+        ids = list(self._robot_ids)
+        reference = self._formation_reference()
+        slots = self._mgr.manual_relative_slots(ids, reference)
+        if slots is None:
+            logger.info("舞蹈开始时未取得保持槽位，跳过自动恢复 api_id=%s devices=%s",
+                        api_id, ids)
+            return
+        layout = {
+            rid: (slot.forward_m, slot.left_m, slot.yaw_deg)
+            for rid, slot in slots.items()
+        }
+        self._pending_dance_resume = {
+            "ids": ids, "reference": reference, "layout": layout,
+            "api_id": api_id, "label": label,
+        }
+        self._dance_resume_timer.start(delay_ms)
+        logger.info("舞蹈动作期间暂停保持，计划自动恢复 api_id=%s label=%s devices=%s "
+                    "reference=%s layout=%r delay_ms=%s",
+                    api_id, label, ids, reference, layout, delay_ms)
+
+    def _resume_after_dance(self):
+        pending = self._pending_dance_resume
+        if pending is None:
+            return
+        self._pending_dance_resume = None
+        ids, reference = pending["ids"], pending["reference"]
+        logger.info("舞蹈结束，准备恢复保持并返回原队形 devices=%s reference=%s layout=%r",
+                    ids, reference, pending["layout"])
+        if ids != self._robot_ids:
+            logger.info("舞蹈自动恢复取消：选择设备已变化 expected=%s actual=%s",
+                        ids, self._robot_ids)
+            return
+        if self._manual_hold_check.isChecked():
+            logger.info("舞蹈自动恢复跳过：保持已被手动重新启用 devices=%s", ids)
+            return
+        if self._formation_reference() != reference:
+            logger.info("舞蹈自动恢复取消：参考设备已变化 expected=%s actual=%s",
+                        reference, self._formation_reference())
+            return
+        if not self._mgr.can_hold_manual_relative_position(ids):
+            self._manual_hold_status.setText(tr(
+                "舞蹈已结束，但连接或校准暂不可用，未自动恢复保持。"))
+            return
+        self._start_manual_formation(layout=pending["layout"])
+        self._manual_hold_status.setText(tr(
+            "舞蹈结束，正在自动恢复保持并返回原队形…"))
 
     def _stop_manual_hold_or_formation(self):
         logger.info("主界面用户点击停止移动/队形 devices=%s hold_checked=%s",
                     self._robot_ids, self._manual_hold_check.isChecked())
+        self._cancel_pending_dance_resume("user_stop")
         self._stop_manual_hold_movement()
         self._mgr.cancel_manual_formation(self._robot_ids)
 
@@ -2279,6 +2374,7 @@ class ControlPanel(QWidget):
 
     def _start_manual_formation(self, *, layout=None, straighten=False,
                                 disable_avoidance=False):
+        self._cancel_pending_dance_resume("formation_request")
         logger.info(
             "主界面开始队形请求 mode=%s layout=%r disable_avoidance=%s devices=%s reference=%s "
             "calibrated=%s hold_checked=%s hold_future_pending=%s",
@@ -2326,6 +2422,7 @@ class ControlPanel(QWidget):
         selection_changed = self._robot_ids != robot_ids
         self._stop_manual_hold_movement(stop_joystick=selection_changed)
         if selection_changed:
+            self._cancel_pending_dance_resume("selection_changed")
             self._manual_hold_check.setChecked(False)
             self._pending_formation = None
             self._input_context = None
