@@ -17,6 +17,7 @@ from lidar_mapping import (
     _inverse_planar_pose,
     _reciprocal_multi_candidate,
     _reciprocal_provisional_pose,
+    _prefer_observed_other_robot,
 )
 
 
@@ -120,6 +121,18 @@ class RecentLivePointCloudTests(unittest.TestCase):
             - devices[names[1]]["pose"][3]
         )
         self.assertLess(abs(math.remainder(heading, math.tau)), math.radians(30))
+
+    def test_near_duplicate_candidates_collapse_by_robot_body_support(self):
+        names, clouds, centers, devices = load_capture("20261225-054516-live-575b495f")
+        candidates = (
+            (2.6564887343027475, -0.9118338863872821, 0.07600286434292294, -1.4961602022305465),
+            (2.8701136799107734, -0.6540255240524718, 0.08005611716443876, -1.2885924205864643),
+        )
+
+        kept = _prefer_observed_other_robot(
+            clouds[1], clouds[0], (centers[1], centers[0]), candidates, "test")
+
+        self.assertEqual(kept, [candidates[0]])
 
     def test_robot_body_support_selects_the_true_aligned_candidate(self):
         names, clouds, centers, devices = load_capture("live-20261225-051124")

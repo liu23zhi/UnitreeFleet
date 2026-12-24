@@ -1114,8 +1114,21 @@ def _prefer_observed_other_robot(source, target, centers, candidates, attempt):
             "点云机器人机身复核 attempt=%s kept=%d supports=%s",
             attempt, best, supports)
         return [candidates[best]]
-    logger.debug("点云机器人机身复核 attempt=%s support=%s retained=all", attempt, supports)
-    return candidates
+    kept = []
+    for index in order:
+        pose = candidates[index]
+        if any(math.dist(pose[:2], candidates[other][:2]) <= 0.35
+               and abs(math.remainder(pose[3] - candidates[other][3], math.tau))
+               <= math.radians(15.0)
+               for other in kept):
+            continue
+        kept.append(index)
+    if len(kept) < len(candidates):
+        logger.info(
+            "点云机器人机身复核 attempt=%s merged_near_duplicates supports=%s kept=%s",
+            attempt, supports, kept)
+    logger.debug("点云机器人机身复核 attempt=%s support=%s retained=%s", attempt, supports, kept)
+    return [candidates[index] for index in kept]
 
 
 def _registration_distance_likelihood(cv2, source_xy, target_xy):
