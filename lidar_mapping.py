@@ -30,6 +30,10 @@ _GO2_STANDING_HEIGHT_M = 0.40
 _RECIPROCAL_PROMOTION_TRANSLATION_M = 0.05
 _RECIPROCAL_PROMOTION_HEIGHT_M = 0.03
 _RECIPROCAL_PROMOTION_YAW_RAD = math.radians(2.0)
+# Raised structure breaks near-ties in floor-supported fits.  Keep this weight
+# small: one localized tall object must not outrank globally supported floor
+# evidence, even when the high-return score of that object is much larger.
+_ELEVATED_ORDERING_WEIGHT = 0.2
 
 
 __all__ = [
@@ -1907,6 +1911,11 @@ def _estimate_planar_candidates_raw(full_source, full_target, *, robot_centers=N
         score, pose, _, features, likelihood = item
         if joint_fit_supported and not structure_search:
             score += feature_weight * (weakest_band[pose] - features)
+        if min_elevated_overlap:
+            # Raised structure separates robot bodies and obstacles from the
+            # large, easily matched floor.  A small floor-only advantage must
+            # not outrank a clearly better raised-surface fit.
+            score += _ELEVATED_ORDERING_WEIGHT * elevated_scores.get(pose, 0.0)
         return score + likelihood_weight * (likelihood or 0.0)
 
     ranked.sort(key=ordering_score, reverse=True)
@@ -1919,6 +1928,11 @@ def _estimate_planar_candidates_raw(full_source, full_target, *, robot_centers=N
     structural_coarse = []
     full_models = None  # Lazy, owned by this solve, in the canonical search direction.
     for score, pose, overlap, features, likelihood in ranked:
+        logger.debug(
+            "点云候选排序 attempt=%s ordering=%.3f overlap=%.3f feature_overlap=%.3f "
+            "elevated=%.3f pose=(%.3f,%.3f,%.3f,%.3f)",
+            attempt, ordering_score((score, pose, overlap, features, likelihood)),
+            overlap, features, elevated_scores.get(pose, 0.0), *pose)
         center = _transform_points(source_anchor, pose)[0, :2]
         yaw = math.remainder(pose[3], math.tau)
         elevated_score = elevated_scores.get(pose, 0.0)

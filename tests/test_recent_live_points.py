@@ -1,4 +1,4 @@
-"""Regression checks for the three consecutive live captures from 2026-12-24."""
+"""Regression checks for recent live captures from 2026-12-24."""
 import json
 import math
 from pathlib import Path
@@ -113,6 +113,35 @@ class RecentLivePointCloudTests(unittest.TestCase):
             - devices[names[1]]["pose"][3]
         )
         self.assertLess(abs(math.remainder(heading, math.tau)), math.radians(30))
+
+    def test_close_parallel_capture_finds_side_by_side_pose(self):
+        names, (source, target), (source_center, target_center), devices = load_capture(
+            "live-20261224-222612")
+        centers = (source_center, target_center)
+        forward = estimate_planar_candidates(
+            source, target, robot_centers=centers)
+        reverse = estimate_planar_candidates(
+            target, source, robot_centers=centers[::-1])
+
+        self._assert_reciprocal(forward, reverse, centers, 0.05, 2.0)
+        offset = transform_points([source_center], forward[0])[0] - target_center
+        separation = math.hypot(*offset[:2])
+        heading = (
+            devices[names[0]]["pose"][3]
+            + forward[0][3]
+            - devices[names[1]]["pose"][3]
+        )
+        target_yaw = devices[names[1]]["pose"][3]
+        cosine, sine = math.cos(target_yaw), math.sin(target_yaw)
+        lateral = -sine * offset[0] + cosine * offset[1]
+        # The observed placement has both heads toward the camera and a narrow
+        # left/right gap.  Go2 is 0.31 m wide, so a parallel side-by-side pair
+        # must exceed that center spacing.  The previous result (0.288 m,
+        # +12 deg, mostly forward) selected a floor alias that overlaps bodies.
+        self.assertGreater(separation, 0.32)
+        self.assertLess(separation, 0.65)
+        self.assertGreater(lateral, 0.30)
+        self.assertLess(abs(math.remainder(heading, math.tau)), math.radians(8))
 
     def test_latest_side_by_side_capture_is_reciprocal_and_consistent(self):
         names, (source, target), (source_center, target_center), devices = load_capture(

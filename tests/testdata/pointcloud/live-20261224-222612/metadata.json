@@ -1,0 +1,100 @@
+{
+  "stage": "live-read",
+  "created_at": "2026-12-24T22:26:12.227511+08:00",
+  "clouds": {
+    "机构的": {
+      "file": "01-cloud.pcd",
+      "points": 43903,
+      "frame": "odom"
+    },
+    "宇凡的": {
+      "file": "02-cloud.pcd",
+      "points": 31783,
+      "frame": "odom"
+    }
+  },
+  "metadata": {
+    "source": "direct_local_webrtc_lidar",
+    "capture_seconds": 4.0,
+    "devices": {
+      "机构的": {
+        "name": "机构的",
+        "ip": "192.168.110.7",
+        "sn": "B42D1000QAM8G80U",
+        "frames": 31,
+        "source_points": 1340109,
+        "empty_frames": 0,
+        "unsupported_frames": 0,
+        "pose": [
+          -0.013217,
+          -0.190781,
+          0.313665,
+          -0.26041945301973113
+        ],
+        "center": [
+          -0.2929073422409903,
+          -0.11625171074324062,
+          0.313665
+        ],
+        "frame": "odom",
+        "first_frame": {
+          "frame": "odom",
+          "stamp": 1798122000.0,
+          "resolution_m": 0.05,
+          "points": 43241
+        },
+        "last_frame": {
+          "frame": "odom",
+          "stamp": 1798122000.0,
+          "resolution_m": 0.05,
+          "points": 43244
+        },
+        "errors": [],
+        "unique_points": 43903,
+        "robot_type": "go2"
+      },
+      "宇凡的": {
+        "name": "宇凡的",
+        "ip": "192.168.110.238",
+        "sn": "B42D1000Q1LD25G0",
+        "frames": 31,
+        "source_points": 952543,
+        "empty_frames": 0,
+        "unsupported_frames": 0,
+        "pose": [
+          -0.255899,
+          -0.477013,
+          0.314411,
+          -0.7347834836283975
+        ],
+        "center": [
+          -0.4706639326810944,
+          -0.282958043375633,
+          0.314411
+        ],
+        "frame": "odom",
+        "first_frame": {
+          "frame": "odom",
+          "stamp": 1798122000.0,
+          "resolution_m": 0.05,
+          "points": 30667
+        },
+        "last_frame": {
+          "frame": "odom",
+          "stamp": 1798122000.0,
+          "resolution_m": 0.05,
+          "points": 30688
+        },
+        "errors": [],
+        "unique_points": 31783,
+        "robot_type": "go2"
+      }
+    },
+    "observed_placement": {
+      "image": "observed-placement.jpg",
+      "image_sha256": "26e7f5319596c608f6733caf671d736c54db3cfc556f16d9ca3b0a2ce93c9a66",
+      "description": "两机左右相邻、间距很小，机头都朝向相机，机身基本平行；画面右侧一只略靠近相机。",
+      "identity_mapping": "照片中没有标识两台机器狗的名称，左右与设备名的对应关系未确认。"
+    }
+  }
+}
