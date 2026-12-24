@@ -63,6 +63,19 @@ _FORMATION_SLOWDOWN_ERROR_M = 0.10
 _FORMATION_PAUSE_ERROR_M = 0.30
 _FORMATION_CRUISE_SPEED_MPS = 0.60
 _FORMATION_MAX_SPEED_MPS = 0.75
+# Idle point-cloud refresh for the manual formation hold.  Only small,
+# physically plausible corrections are accepted, and only while every robot is
+# stationary and the LiDAR stream is free for passive preview.
+_AUTO_CORRECTION_IDLE_S = 0.8
+_AUTO_CORRECTION_INTERVAL_S = 10.0
+_AUTO_CORRECTION_CAPTURE_S = 2.5
+_AUTO_CORRECTION_MIN_FRAMES = 4
+_AUTO_CORRECTION_MIN_POINTS = 1000
+_AUTO_CORRECTION_MAX_SHIFT_M = 0.35
+_AUTO_CORRECTION_MAX_YAW_RAD = math.radians(12.0)
+_AUTO_CORRECTION_MIN_SHIFT_M = 0.03
+_AUTO_CORRECTION_MIN_YAW_RAD = math.radians(1.5)
+_AUTO_CORRECTION_MIN_SEPARATION_M = 0.32
 _precision_request_ids = count(1)
 
 _SPORT_SUPERSEDED = object()
@@ -1748,6 +1761,12 @@ class RobotManager(QObject):
             self.relative_position_status.emit(
                 hold_id, _t("相对位置保持已停止：{error}", error=str(exc)))
         finally:
+            auto_task = state.get("auto_correction_task")
+            if auto_task is not None:
+                if not auto_task.done():
+                    auto_task.cancel()
+                await asyncio.gather(auto_task, return_exceptions=True)
+                state["auto_correction_task"] = None
             owned = self._relative_position_hold_tasks.get(hold_id) is asyncio.current_task()
             if self._manual_hold_state is state:
                 self._stop_manual_hold_group(state)
@@ -1787,6 +1806,193 @@ class RobotManager(QObject):
                 except Exception:
                     logger.debug("多机停止指令发送失败", exc_info=True)
 
+    def _auto_correction_allowed(self, state):
+        """Whether an idle, still-calibrated hold may consume passive LiDAR data."""
+        if self._manual_hold_state is not state or state.get("paused"):
+            return False
+        control = state.get("input")
+        if control is not None and time.monotonic() - control[0] <= 0.35:
+            return False
+        return (
+            self.motion_context_current(state["motion_tickets"])
+            and self._manual_hold_calibration(state["robot_ids"]) is state["calibration"]
+            and all(pub.channel.readyState == "open" for pub in state["pubs"].values())
+        )
+
+    def _auto_correction_streams_free(self, ids):
+        return not any(
+            rid in self._lidar_sessions or rid in self._lidar_starting
+            or rid in self._lidar_stopping or rid in self._lidar_capture_requests
+            for rid in ids
+        )
+
+    @staticmethod
+    def _auto_correction_poses_stable(previous, current, ids):
+        if previous is None:
+            return False
+        for rid in ids:
+            old, new = previous.get(rid), current.get(rid)
+            if old is None or new is None:
+                return False
+            if math.dist(old[:2], new[:2]) > 0.02:
+                return False
+            if abs(math.remainder(new[2] - old[2], math.tau)) > math.radians(1.5):
+                return False
+        return True
+
+    async def _auto_correct_relative_position(self, state):
+        """Refresh the hold calibration from passive, stationary LiDAR scans.
+
+        The formation offsets established when the hold started are deliberately
+        kept.  Correcting the odom-to-reference transforms makes the hold loop
+        pull the robots back toward that original formation instead of silently
+        accepting obstacle-avoidance drift.  Ambiguous, weak, implausibly large,
+        or body-overlapping corrections are discarded.
+        """
+        from lidar_mapping import PointCloudMap, estimate_planar_preview, transform_points
+
+        ids = state["robot_ids"]
+        leader = state["reference_id"]
+        calibration = state["calibration"]
+        frames = calibration[2]
+        loop = asyncio.get_running_loop()
+        clouds = {rid: PointCloudMap.full_resolution() for rid in ids}
+        centers = {rid: None for rid in ids}
+        counts = {rid: 0 for rid in ids}
+        callbacks = {}
+        attached = []
+
+        def callback_for(rid):
+            expected_frame = str(frames.get(rid, "")).strip().lower()
+
+            def on_cloud(points, metadata):
+                if not self._auto_correction_allowed(state):
+                    return
+                frame_id = str(getattr(metadata, "frame_id", "") or "").strip().lower()
+                if frame_id != expected_frame or points is None or not len(points):
+                    return
+                try:
+                    clouds[rid].add_frame(points)
+                except Exception:
+                    logger.debug("自动修正忽略不可用点云帧 [%s]", rid, exc_info=True)
+                    return
+                center = getattr(metadata, "robot_center", None)
+                try:
+                    center = tuple(float(value) for value in (center or ()))[:3]
+                except (TypeError, ValueError):
+                    center = ()
+                if len(center) == 3 and all(math.isfinite(value) for value in center):
+                    centers[rid] = center
+                counts[rid] += 1
+
+            return on_cloud
+
+        try:
+            for rid in ids:
+                callback = callback_for(rid)
+                callbacks[rid] = callback
+                await self._attach_lidar_preview(rid, callback)
+                attached.append(rid)
+            deadline = loop.time() + _AUTO_CORRECTION_CAPTURE_S
+            while loop.time() < deadline:
+                if not self._auto_correction_allowed(state):
+                    return
+                if all(counts[rid] >= _AUTO_CORRECTION_MIN_FRAMES
+                       and centers[rid] is not None
+                       and clouds[rid].point_count >= _AUTO_CORRECTION_MIN_POINTS
+                       for rid in ids):
+                    break
+                await asyncio.sleep(0.05)
+            complete = all(
+                counts[rid] >= _AUTO_CORRECTION_MIN_FRAMES
+                and centers[rid] is not None
+                and clouds[rid].point_count >= _AUTO_CORRECTION_MIN_POINTS
+                for rid in ids)
+            for rid in reversed(attached):
+                try:
+                    await self._detach_lidar_preview(rid, callbacks[rid])
+                except Exception:
+                    logger.debug("自动修正停止雷达预览失败 [%s]", rid, exc_info=True)
+            attached.clear()
+            if not complete or not self._auto_correction_allowed(state):
+                return
+            snapshots = {rid: clouds[rid].snapshot() for rid in ids}
+            updates = {}
+            for rid in ids:
+                if rid == leader:
+                    continue
+                preview = await asyncio.to_thread(
+                    estimate_planar_preview,
+                    snapshots[rid], snapshots[leader],
+                    robot_centers=(centers[rid], centers[leader]),
+                )
+                if preview.provisional or len(preview.poses) != 1:
+                    logger.info(
+                        "主界面相对位置自动修正跳过 reference=%s device=%s provisional=%s candidates=%d",
+                        leader, rid, preview.provisional, len(preview.poses))
+                    return
+                pose = preview.poses[0]
+                separation = math.dist(
+                    transform_points([centers[rid]], pose)[0][:2],
+                    centers[leader][:2])
+                if separation < _AUTO_CORRECTION_MIN_SEPARATION_M:
+                    logger.info(
+                        "主界面相对位置自动修正拒绝 reference=%s device=%s "
+                        "reason=overlapping_bodies separation_m=%.3f",
+                        leader, rid, separation)
+                    return
+                updates[rid] = pose
+            if not self._auto_correction_allowed(state):
+                return
+            changes = {}
+            maximum_shift = 0.0
+            maximum_yaw = 0.0
+            with self._lock:
+                if self._ground_alignment is not calibration:
+                    return
+                for rid, pose in updates.items():
+                    old = calibration[1].get(rid)
+                    if old is None:
+                        return
+                    shift = math.dist(pose[:2], old[:2])
+                    yaw_shift = abs(math.remainder(pose[3] - old[3], math.tau))
+                    if (shift > _AUTO_CORRECTION_MAX_SHIFT_M
+                            or yaw_shift > _AUTO_CORRECTION_MAX_YAW_RAD):
+                        logger.info(
+                            "主界面相对位置自动修正拒绝 reference=%s device=%s "
+                            "shift_m=%.3f yaw_deg=%.2f",
+                            leader, rid, shift, math.degrees(yaw_shift))
+                        return
+                    maximum_shift = max(maximum_shift, shift)
+                    maximum_yaw = max(maximum_yaw, yaw_shift)
+                    if (shift >= _AUTO_CORRECTION_MIN_SHIFT_M
+                            or yaw_shift >= _AUTO_CORRECTION_MIN_YAW_RAD):
+                        changes[rid] = (
+                            float(pose[0]), float(pose[1]), float(pose[2]),
+                            math.remainder(float(pose[3]), math.tau))
+                if not changes:
+                    logger.info("主界面相对位置自动修正无需更新 reference=%s", leader)
+                    return
+                for rid, pose in changes.items():
+                    calibration[1][rid] = pose
+            logger.info(
+                "主界面相对位置自动修正应用 reference=%s devices=%r",
+                leader, sorted(changes))
+            self.relative_position_status.emit(
+                state["hold_id"],
+                _t("已用当前点云自动修正相对位置（最大平移 {shift:.0f} cm、偏航 {yaw:.1f}°）。",
+                   shift=maximum_shift * 100, yaw=math.degrees(maximum_yaw)))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("主界面相对位置自动修正失败", exc_info=True)
+        finally:
+            for rid in reversed(attached):
+                try:
+                    await self._detach_lidar_preview(rid, callbacks[rid])
+                except Exception:
+                    logger.debug("自动修正停止雷达预览失败 [%s]", rid, exc_info=True)
+
     async def _run_manual_relative_position_hold(self, state):
         from relative_position import estimate_ground_pose, formation_drive_velocity, formation_target_pose
 
@@ -1810,6 +2016,10 @@ class RobotManager(QObject):
         recover_until = 0.0
         slowing = False
         loop = asyncio.get_running_loop()
+        auto_task = None
+        idle_since = None
+        idle_poses = None
+        last_auto_at = -math.inf
 
         while True:
             await asyncio.sleep(0.08)
@@ -1821,10 +2031,39 @@ class RobotManager(QObject):
                 raise RuntimeError(_t("相对位置保持设备连接已变化"))
             if any(now - state["pose_times"][rid] > _PRECISION_TELEMETRY_TIMEOUT for rid in ids):
                 raise RuntimeError(_t("相对位置保持缺少位姿反馈"))
+            if auto_task is not None and auto_task.done():
+                try:
+                    auto_task.result()
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("主界面相对位置自动修正异常 reference=%s", leader)
+                auto_task = None
+                state["auto_correction_task"] = None
+                last_auto_at = time.monotonic()
             control = state["input"]
-            if control is None or time.monotonic() - control[0] > 0.35:
+            current_monotonic = time.monotonic()
+            if control is None or current_monotonic - control[0] > 0.35:
                 self._stop_manual_hold_group(state)
+                poses = {rid: state["latest_poses"][rid] for rid in ids}
+                if (idle_since is None
+                        or not self._auto_correction_poses_stable(idle_poses, poses, ids)):
+                    idle_poses = poses
+                    idle_since = current_monotonic
+                elif (auto_task is None
+                        and current_monotonic - idle_since >= _AUTO_CORRECTION_IDLE_S
+                        and current_monotonic - last_auto_at >= _AUTO_CORRECTION_INTERVAL_S
+                        and self._auto_correction_streams_free(ids)
+                        and self._auto_correction_allowed(state)):
+                    last_auto_at = current_monotonic
+                    auto_task = asyncio.create_task(
+                        self._auto_correct_relative_position(state))
+                    state["auto_correction_task"] = auto_task
                 continue
+            idle_since = None
+            idle_poses = None
+            if auto_task is not None and not auto_task.done():
+                auto_task.cancel()
 
             recovery = [robot for robot in state["robots"] if robot.needs_recovery]
             if recovery:

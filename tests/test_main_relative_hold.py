@@ -2,7 +2,10 @@ import json
 import os
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
+
+import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -10,7 +13,9 @@ from PyQt6.QtWidgets import QApplication
 
 with patch("logging.handlers.RotatingFileHandler",
            return_value=__import__("logging").NullHandler()):
+    import backend
     from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager
+    from lidar_mapping import PlanarPosePreview
     from main_window import ControlPanel, LogPanel
 from unitree_webrtc_connect.constants import RTC_TOPIC, SPORT_CMD
 
@@ -62,6 +67,98 @@ class MainRelativeHoldTests(unittest.TestCase):
             if topic == RTC_TOPIC["SPORT_MOD"]
             and data["header"]["identity"]["api_id"] == api_id
         ]
+
+    def _start_idle_calibrated_hold(self):
+        self.manager.set_ground_alignment(
+            "reference",
+            {"reference": (0.0, 0.0, 0.0, 0.0),
+             "follower": (0.0, -1.0, 0.0, 0.0)},
+            {"reference": "odom", "follower": "odom"},
+        )
+        startup = self.manager.start_manual_relative_position_hold(
+            ["reference", "follower"], "reference")
+        self._wait_for_subscriptions()
+        self._publish_pose("reference")
+        self._publish_pose("follower")
+        self.assertEqual(startup.result(timeout=2), "manual")
+
+    def _publish_until(self, condition, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._publish_pose("reference")
+            self._publish_pose("follower")
+            if condition():
+                return True
+            time.sleep(0.02)
+        return condition()
+
+    def test_idle_hold_auto_corrects_small_relative_shift_from_point_clouds(self):
+        corrected = (0.0, -1.1, 0.0, 0.0)
+
+        async def fake_attach(robot_id, callback):
+            del robot_id
+            callback(
+                np.array([[0.0, 0.0, 0.1], [0.2, 0.0, 0.1]]),
+                SimpleNamespace(frame_id="odom", robot_center=(0.0, 0.0, 0.3)),
+            )
+
+        async def fake_detach(robot_id, callback):
+            del robot_id, callback
+
+        with (
+            patch.multiple(
+                "backend",
+                _AUTO_CORRECTION_IDLE_S=0.05,
+                _AUTO_CORRECTION_INTERVAL_S=0.6,
+                _AUTO_CORRECTION_CAPTURE_S=0.3,
+                _AUTO_CORRECTION_MIN_FRAMES=1,
+                _AUTO_CORRECTION_MIN_POINTS=1,
+            ),
+            patch.object(self.manager, "_attach_lidar_preview", side_effect=fake_attach),
+            patch.object(self.manager, "_detach_lidar_preview", side_effect=fake_detach),
+            patch("lidar_mapping.estimate_planar_preview",
+                  return_value=PlanarPosePreview((corrected,))) as solver,
+        ):
+            self._start_idle_calibrated_hold()
+            self.assertTrue(self._publish_until(
+                lambda: self.manager.ground_alignment[1]["follower"] == corrected))
+            self.assertGreaterEqual(solver.call_count, 1)
+        self.assertEqual(self.manager.ground_alignment[1]["follower"], corrected)
+
+    def test_idle_auto_correction_rejects_implausibly_large_shift(self):
+        original = (0.0, -1.0, 0.0, 0.0)
+        rejected = (0.0, -1.5, 0.0, 0.0)
+
+        async def fake_attach(robot_id, callback):
+            del robot_id
+            callback(
+                np.array([[0.0, 0.0, 0.1], [0.2, 0.0, 0.1]]),
+                SimpleNamespace(frame_id="odom", robot_center=(0.0, 0.0, 0.3)),
+            )
+
+        async def fake_detach(robot_id, callback):
+            del robot_id, callback
+
+        with (
+            patch.multiple(
+                "backend",
+                _AUTO_CORRECTION_IDLE_S=0.05,
+                _AUTO_CORRECTION_INTERVAL_S=0.6,
+                _AUTO_CORRECTION_CAPTURE_S=0.3,
+                _AUTO_CORRECTION_MIN_FRAMES=1,
+                _AUTO_CORRECTION_MIN_POINTS=1,
+            ),
+            patch.object(self.manager, "_attach_lidar_preview", side_effect=fake_attach),
+            patch.object(self.manager, "_detach_lidar_preview", side_effect=fake_detach),
+            patch("lidar_mapping.estimate_planar_preview",
+                  return_value=PlanarPosePreview((rejected,))) as solver,
+        ):
+            self._start_idle_calibrated_hold()
+            self.assertTrue(self._publish_until(lambda: solver.call_count >= 1))
+            time.sleep(0.15)
+            self._publish_pose("reference")
+            self._publish_pose("follower")
+        self.assertEqual(self.manager.ground_alignment[1]["follower"], original)
 
     def test_calibrated_multi_robot_hold_propagates_input_and_stops_group(self):
         self.manager.set_ground_alignment(
