@@ -15,6 +15,7 @@ from lidar_mapping import (
     refine_planar_candidate,
     transform_points,
     _inverse_planar_pose,
+    _reciprocal_multi_candidate,
     _reciprocal_provisional_pose,
 )
 
@@ -163,6 +164,39 @@ class RecentLivePointCloudTests(unittest.TestCase):
         self.assertGreater(separation, 0.45)
         self.assertLess(separation, 0.9)
         self.assertLess(abs(math.remainder(heading, math.tau)), math.radians(12))
+
+    def test_multi_candidate_reciprocal_rejects_competing_near_pairs(self):
+        centers = (np.array([0.0, 0.0, 0.3]), np.array([0.0, 0.0, 0.3]))
+        forward = ((0.0, 0.0, 0.0, 0.0), (0.06, 0.0, 0.0, 0.0))
+        reverse = ((0.0, 0.0, 0.0, 0.0), (-0.06, 0.0, 0.0, 0.0))
+        with patch("lidar_mapping._estimate_planar_candidates_raw",
+                   return_value=reverse):
+            selected = _reciprocal_multi_candidate(
+                np.zeros((0, 3)), np.zeros((0, 3)), centers, forward)
+        self.assertIsNone(selected)
+
+    def test_angled_side_by_side_capture_uses_the_reciprocal_pose(self):
+        names, (source, target), (source_center, target_center), devices = load_capture(
+            "live-20261224-232151")
+        centers = (source_center, target_center)
+        forward = estimate_planar_preview(
+            source, target, robot_centers=centers)
+        reverse = estimate_planar_preview(
+            target, source, robot_centers=centers[::-1])
+
+        self.assertFalse(forward.provisional)
+        self.assertFalse(reverse.provisional)
+        self._assert_reciprocal(forward.poses, reverse.poses, centers, 0.05, 2.0)
+        offset = transform_points([source_center], forward.poses[0])[0] - target_center
+        separation = math.hypot(*offset[:2])
+        heading = (
+            devices[names[0]]["pose"][3]
+            + forward.poses[0][3]
+            - devices[names[1]]["pose"][3]
+        )
+        self.assertGreater(separation, 0.42)
+        self.assertLess(separation, 0.58)
+        self.assertLess(abs(math.remainder(heading, math.tau)), math.radians(15))
 
     def test_latest_side_by_side_capture_is_reciprocal_and_consistent(self):
         names, (source, target), (source_center, target_center), devices = load_capture(

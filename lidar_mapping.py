@@ -34,6 +34,14 @@ _RECIPROCAL_PROMOTION_YAW_RAD = math.radians(2.0)
 # small: one localized tall object must not outrank globally supported floor
 # evidence, even when the high-return score of that object is much larger.
 _ELEVATED_ORDERING_WEIGHT = 0.2
+# Within a near-duplicate cluster, require a clearly stronger raised-surface
+# fit before replacing the first pose; a small score difference is noisy.
+_DEDUP_ELEVATED_IMPROVEMENT = 0.05
+# To collapse an ambiguous preview, allow one slightly wider pair to be counted
+# so a weaker alias elsewhere cannot make the real pair look unique.  The chosen
+# pair must still satisfy the strict promotion limits below.
+_RECIPROCAL_NEAR_TRANSLATION_M = 0.08
+_RECIPROCAL_NEAR_YAW_RAD = math.radians(3.0)
 
 
 __all__ = [
@@ -1608,6 +1616,46 @@ def _reciprocal_provisional_pose(source, target, centers, forward_evidence):
     return forward
 
 
+def _reciprocal_multi_candidate(source, target, centers, candidates):
+    """Resolve a preview ambiguity only when one forward/reverse pair agrees tightly."""
+    reverse_evidence = []
+    reverse_candidates = _estimate_planar_candidates_raw(
+        target, source, robot_centers=centers[::-1],
+        review_seeds=reverse_evidence)
+    if not reverse_candidates:
+        return None
+    anchor = np.asarray([centers[0]], dtype=np.float64)
+    pairs = []
+    for forward in candidates:
+        forward_center = _transform_points(anchor, forward)[0]
+        for reverse in reverse_candidates:
+            inverse = _inverse_planar_pose(reverse)
+            reverse_center = _transform_points(anchor, inverse)[0]
+            displacement = float(np.linalg.norm(forward_center - reverse_center))
+            yaw_error = abs(math.remainder(forward[3] - inverse[3], math.tau))
+            if (displacement <= _RECIPROCAL_NEAR_TRANSLATION_M
+                    and abs(forward_center[2] - reverse_center[2]) <= _RECIPROCAL_PROMOTION_HEIGHT_M
+                    and yaw_error <= _RECIPROCAL_NEAR_YAW_RAD):
+                pairs.append((forward, displacement, yaw_error))
+    if len(pairs) != 1:
+        if pairs:
+            logger.info(
+                "点云互逆多候选 attempt=%s outcome=ambiguous pairs=%d forward=%d reverse=%d",
+                registration_attempt.get(), len(pairs), len(candidates), len(reverse_candidates))
+        return None
+    forward, displacement, yaw_error = pairs[0]
+    if (displacement > _RECIPROCAL_PROMOTION_TRANSLATION_M
+            or yaw_error > _RECIPROCAL_PROMOTION_YAW_RAD):
+        logger.info(
+            "点云互逆多候选 attempt=%s outcome=near_but_not_strict return_m=%.3f return_yaw_deg=%.2f",
+            registration_attempt.get(), displacement, math.degrees(yaw_error))
+        return None
+    logger.info(
+        "点云互逆多候选 attempt=%s outcome=selected return_m=%.3f return_yaw_deg=%.2f pose=%s",
+        registration_attempt.get(), displacement, math.degrees(yaw_error), forward)
+    return forward
+
+
 def _estimate_pair(source_points, target_points, centers, *, review):
     source, target = _as_points(source_points), _as_points(target_points)
     evidence = [] if review or centers is not None else None
@@ -1619,6 +1667,11 @@ def _estimate_pair(source_points, target_points, centers, *, review):
         promoted = _reciprocal_provisional_pose(source, target, centers, evidence)
         if promoted is not None:
             candidates = (promoted,)
+            reciprocal = True
+    if review and not reciprocal and centers is not None and len(candidates) > 1:
+        selected = _reciprocal_multi_candidate(source, target, centers, candidates)
+        if selected is not None:
+            candidates = (selected,)
             reciprocal = True
     if not candidates:
         if review:
@@ -1941,22 +1994,38 @@ def _estimate_planar_candidates_raw(full_source, full_target, *, robot_centers=N
             # Floor coverage varies with the visible crop. Rank coarse choices
             # by the common height-band structure before coverage.
             structural_coarse.append((overlap + 4.0 * features, center, pose))
-        if any(np.linalg.norm(center - other_center) <= 0.40
-               and abs(math.remainder(yaw - other_pose[3], math.tau)) <= math.radians(12)
-               for other_center, other_pose, _, _ in distinct):
-            continue
         # Keep the nearly aligned odometry hypothesis available for preview
         # when a broad, low-feature scan produces several floor matches.
         near_origin = (centers_apart_at_origin and bands and overlap >= 0.35
                        and math.hypot(*pose[:2]) <= 0.25 and abs(yaw) <= math.radians(12))
-        if len(distinct) >= 4 and not near_origin:
-            continue
         elevated_supported = (
             min_elevated_overlap > 0 and elevated_score >= peak * 0.75
             and _supports_elevated_alignment(overlap, features, elevated_score)
         )
         keep_coarse = (near_origin or elevated_supported or (robot_centers is None and features >= 0.38)
                        or (min_elevated_overlap > 0 and overlap >= 0.35 and features >= 0.39))
+        duplicate_index = next(
+            (index for index, (other_center, other_pose, _, _) in enumerate(distinct)
+             if np.linalg.norm(center - other_center) <= 0.40
+             and abs(math.remainder(yaw - other_pose[3], math.tau)) <= math.radians(12)),
+            None,
+        )
+        if duplicate_index is not None:
+            # Two near-identical transformed cloud medians can still describe
+            # different robot placements when the bodies are close.  Within a
+            # dedup cluster prefer the fit supported by raised structure so a
+            # true position is not discarded before reciprocal confirmation.
+            if (min_elevated_overlap and keep_coarse
+                    and elevated_score > distinct[duplicate_index][3] + _DEDUP_ELEVATED_IMPROVEMENT):
+                logger.debug(
+                    "点云配准候选替换 attempt=%s candidate=%d elevated=%.3f previous=%.3f "
+                    "pose=(%.3f,%.3f,%.3f,%.3f)",
+                    attempt, duplicate_index + 1, elevated_score,
+                    distinct[duplicate_index][3], *pose)
+                distinct[duplicate_index] = (center, pose, keep_coarse, elevated_score)
+            continue
+        if len(distinct) >= 4 and not near_origin:
+            continue
         distinct.append((center, pose, keep_coarse, elevated_score))
         logger.debug(
             "点云配准候选 attempt=%s candidate=%d score=%.3f overlap=%.3f "
