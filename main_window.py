@@ -2102,6 +2102,7 @@ class ControlPanel(QWidget):
         self._mgr.ground_alignment_changed.connect(self._on_manual_calibration_changed)
         self._mgr.relative_position_status.connect(self._on_manual_hold_status)
         self._mgr.relative_position_failed.connect(self._on_manual_hold_failed)
+        self._mgr.relative_position_preempted.connect(self._on_manual_hold_preempted)
 
     def _update_manual_hold_controls(self):
         robots = [self._mgr.get_robot(rid) for rid in self._robot_ids]
@@ -2170,6 +2171,13 @@ class ControlPanel(QWidget):
         if hold_id == "manual" and self._manual_hold_check.isChecked():
             self._manual_hold_check.setChecked(False)
             self._manual_hold_status.setText(tr("保持相对位置已停止：{error}", error=error))
+
+    def _on_manual_hold_preempted(self, hold_id, message):
+        logger.info("主界面保持被手动动作接管 hold=%s message=%s checked=%s",
+                    hold_id, message, self._manual_hold_check.isChecked())
+        if hold_id == "manual" and self._manual_hold_check.isChecked():
+            self._manual_hold_check.setChecked(False)
+            self._manual_hold_status.setText(message)
 
     def _stop_manual_hold_or_formation(self):
         logger.info("主界面用户点击停止移动/队形 devices=%s hold_checked=%s",

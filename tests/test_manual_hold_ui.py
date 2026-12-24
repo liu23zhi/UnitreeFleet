@@ -177,6 +177,15 @@ class ManualHoldUiTests(unittest.TestCase):
         self.assertIs(self.panel._manual_hold_future, startup)
         startup.set_result("manual")
 
+    def test_manual_action_preemption_clears_hold_without_failure_message(self):
+        self.panel._manual_hold_check.blockSignals(True)
+        self.panel._manual_hold_check.setChecked(True)
+        self.panel._manual_hold_check.blockSignals(False)
+        self.panel._on_manual_hold_preempted(
+            "manual", "已切换到手动动作，保持相对位置和当前队形已退出。")
+        self.assertFalse(self.panel._manual_hold_check.isChecked())
+        self.assertIn("已切换到手动动作", self.panel._manual_hold_status.text())
+
     def test_failed_hold_clears_input_before_ordinary_control_resumes(self):
         self.manager.set_ground_alignment("reference", self.transforms, self.frames)
         with patch.object(self.manager, "start_manual_relative_position_hold",

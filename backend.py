@@ -649,6 +649,7 @@ class RobotManager(QObject):
     choreography_interrupted = pyqtSignal(object, str)  # exact playback lease, local reason
     relative_position_status = pyqtSignal(str, str)  # hold_id, message
     relative_position_failed = pyqtSignal(str, str)  # hold_id, error
+    relative_position_preempted = pyqtSignal(str, str)  # hold_id, manual-action message
     ground_alignment_changed = pyqtSignal()
     avoidance_changed = pyqtSignal(str)  # re-read this device's connection-bound state
 
@@ -1497,7 +1498,9 @@ class RobotManager(QObject):
         state["formation_spec"] = None
         state["formation_revision"] = state.get("formation_revision", 0) + 1
         state["formation_result"] = "cancelled"
-        self.relative_position_status.emit(state["hold_id"], _t("已取消自动摆正。"))
+        state["formation_rebase_pending"] = True
+        self.relative_position_status.emit(
+            state["hold_id"], _t("已取消自动摆正；保持基准将更新为当前站位。"))
 
     async def _apply_manual_formation_async(self, state, spec):
         if self._manual_hold_state is not state:
@@ -2359,13 +2362,15 @@ class RobotManager(QObject):
                 state["formation_spec"] = None
                 state["formation_revision"] = formation_revision + 1
                 state["formation_result"] = "cancelled"
+                state["formation_rebase_pending"] = True
                 formation = None
                 active_formation_revision = None
                 active_formation_slots = {}
                 formation_waiting = False
                 await set_formation_avoidance(False)
                 self.relative_position_status.emit(
-                    state["hold_id"], _t("手动输入优先，已取消自动摆正。"))
+                    state["hold_id"],
+                    _t("手动输入优先，已取消自动摆正；保持基准将更新为当前站位。"))
             if formation is not None and not input_active:
                 if formation_revision != active_formation_revision:
                     if auto_task is not None and not auto_task.done():
@@ -2528,6 +2533,7 @@ class RobotManager(QObject):
                     state["formation_spec"] = None
                     state["formation_revision"] = formation_revision + 1
                     state["formation_result"] = "stalled" if stalled else "timeout"
+                    state["formation_rebase_pending"] = True
                     active_formation_revision = None
                     active_formation_slots = {}
                     formation_best = None
@@ -2547,8 +2553,8 @@ class RobotManager(QObject):
                     formation_commands = {}
                     self.relative_position_status.emit(
                         state["hold_id"],
-                        _t("自动摆正未完成：已持续发送运动指令但设备未产生有效位移，请检查路径障碍或设备避障。" if stalled
-                           else "自动摆正超时。保持相对位置仍在运行。"))
+                        _t("自动摆正未完成：已持续发送运动指令但设备未产生有效位移，请检查路径障碍或设备避障；已按当前站位重建保持基准。" if stalled
+                           else "自动摆正超时；已按当前站位重建保持基准。"))
                     continue
                 commands = {}
                 for rid, target in targets.items():
@@ -2599,6 +2605,19 @@ class RobotManager(QObject):
                 formation_best = None
                 formation_waiting = False
                 await set_formation_avoidance(False)
+                if state.pop("formation_rebase_pending", False):
+                    current_poses = map_poses(state["latest_poses"])
+                    offsets = {
+                        rid: (pose[0], pose[1], 0.0, pose[2])
+                        for rid, pose in current_poses.items()
+                    }
+                    radius = max(
+                        math.hypot(offsets[rid][0] - offsets[leader][0],
+                                   offsets[rid][1] - offsets[leader][1])
+                        for rid in ids)
+                    logger.info(
+                        "主界面队形退出后按当前站位重建保持基准 reference=%s offsets=%s",
+                        leader, offsets)
             if control is None or current_monotonic - control[0] > 0.35:
                 self._stop_manual_hold_group(state)
                 poses = {rid: state["latest_poses"][rid] for rid in ids}
@@ -3726,8 +3745,8 @@ class RobotManager(QObject):
         if preempt_hold and set(robot_ids).intersection(
                 self._relative_position_hold_robots.get("manual", ())):
             await self._stop_relative_position_hold_async("manual")
-            self.relative_position_failed.emit(
-                "manual", _t("手动动作优先，已停止保持"))
+            self.relative_position_preempted.emit(
+                "manual", _t("已切换到手动动作，保持相对位置和当前队形已退出。"))
             # The hold retired its motion generation.  Capture a fresh transport
             # context, but keep the operator-time order so an older queued action
             # cannot supersede a newer click while both wait for the hold to end.
