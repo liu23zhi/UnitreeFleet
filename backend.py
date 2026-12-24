@@ -83,6 +83,8 @@ _FORMATION_ORBIT_CLEARANCE_MARGIN_M = 0.04
 _FORMATION_ORBIT_STEP_RAD = math.radians(10.0)
 _FORMATION_EMERGENCY_CLEARANCE_M = 0.60
 _FORMATION_WAYPOINT_TOLERANCE_M = 0.01
+_FORMATION_YAW_FIRST_DISTANCE_M = 0.15
+_FORMATION_YAW_FIRST_ANGLE_RAD = math.radians(10.0)
 # Idle point-cloud refresh for the manual formation hold.  Only small,
 # physically plausible corrections are accepted, and only while every robot is
 # stationary and the LiDAR stream is free for passive preview.
@@ -2559,7 +2561,8 @@ class RobotManager(QObject):
                         tuple(round(float(value), 3) for value in reference_pose))
                     self.relative_position_status.emit(
                         state["hold_id"],
-                        _t("检测到设备间距过近（{distance:.2f} m），已停止队形调整。",
+                        _t("检测到设备间距过近（{distance:.2f} m），已停止队形调整。"
+                           "请先手动将设备分开到至少 0.80 m 后重试。",
                            distance=closest_pair[2]))
                     continue
                 targets = {
@@ -2686,6 +2689,15 @@ class RobotManager(QObject):
                         min_speed=_FORMATION_ALIGN_MIN_SPEED_MPS,
                         max_yaw_rate=_FORMATION_ALIGN_YAW_RATE_RAD_S,
                     )
+                    final_distance = math.dist(poses[rid][:2], targets[rid][:2])
+                    final_yaw_error = abs(math.remainder(
+                        targets[rid][2] - poses[rid][2], math.tau))
+                    if (final_distance <= _FORMATION_YAW_FIRST_DISTANCE_M
+                            and final_yaw_error > _FORMATION_YAW_FIRST_ANGLE_RAD):
+                        # Near the target, align the heading first.  Moving at
+                        # the 0.12 m/s minimum approach speed while correcting a
+                        # large yaw error can overshoot toward the reference.
+                        commands[rid] = (0.0, 0.0, commands[rid][2])
                 if current_monotonic - last_formation_log_at >= _FORMATION_LOG_INTERVAL_S:
                     last_formation_log_at = current_monotonic
                     logger.info(
