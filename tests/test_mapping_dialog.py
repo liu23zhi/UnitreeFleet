@@ -495,7 +495,7 @@ class MappingDialogTests(unittest.TestCase):
         self.assertIn("设备甲", self.dialog._comparison_canvas._owner_name)
         self.assertIn("设备丙", self.dialog._comparison_canvas._owner_name)
 
-    def test_two_selected_captured_clouds_show_side_by_side_before_alignment(self):
+    def test_two_selected_captured_clouds_fill_both_left_device_panels(self):
         for robot_id, name in (("go2-a", "设备甲"), ("go2-b", "设备乙")):
             self._add_mock_robot(robot_id, name)
             self.dialog._target_rows[robot_id][0].setChecked(True)
@@ -508,16 +508,32 @@ class MappingDialogTests(unittest.TestCase):
         dialog._update_mark_views()
 
         self.assertEqual(dialog._mark_canvas._owner_name, "设备乙")
-        self.assertEqual(dialog._comparison_canvas._owner_name, "设备甲 · 原始点云")
-        self.assertIn("尚未配准", dialog._comparison_title.text())
+        self.assertEqual(dialog._peer_canvas._owner_name, "设备甲")
+        self.assertTrue(dialog._peer_title.text().endswith("设备甲"))
         np.testing.assert_allclose(dialog._mark_canvas._points, second.snapshot())
-        np.testing.assert_allclose(dialog._comparison_canvas._points, first.snapshot())
+        np.testing.assert_allclose(dialog._peer_canvas._points, first.snapshot())
+        self.assertEqual(dialog._comparison_canvas._owner_name, "")
+        self.assertEqual(len(dialog._comparison_canvas._points), 0)
 
         dialog._mark_reference_check.click()
         self.assertEqual(dialog._mark_canvas._owner_name, "设备甲")
-        self.assertEqual(dialog._comparison_canvas._owner_name, "设备乙 · 原始点云")
+        self.assertEqual(dialog._peer_canvas._owner_name, "设备乙")
         np.testing.assert_allclose(dialog._mark_canvas._points, first.snapshot())
-        np.testing.assert_allclose(dialog._comparison_canvas._points, second.snapshot())
+        np.testing.assert_allclose(dialog._peer_canvas._points, second.snapshot())
+
+    def test_live_preview_updates_both_left_device_panels(self):
+        for robot_id, name in (("go2-a", "设备甲"), ("go2-b", "设备乙")):
+            self._add_mock_robot(robot_id, name)
+            self.dialog._target_rows[robot_id][0].setChecked(True)
+        dialog = self.dialog
+        first = np.array([[0.0, 0.0, 0.2], [1.0, 0.0, 0.3]])
+        second = np.array([[2.0, 0.0, 0.2], [3.0, 0.0, 0.4]])
+        with patch.object(self.manager, "set_mapping_preview"):
+            dialog._preview_btn.click()
+            self.manager.mapping_preview_cloud.emit("go2-a", first, self._frame("go2-a"))
+            self.manager.mapping_preview_cloud.emit("go2-b", second, self._frame("go2-b"))
+        np.testing.assert_array_equal(dialog._mark_canvas._points, second)
+        np.testing.assert_array_equal(dialog._peer_canvas._points, first)
 
     def test_pair_guesses_display_named_origins_and_chain_to_first_reference(self):
         for robot_id, name in (("a", "设备甲"), ("b", "设备乙"), ("c", "设备丙")):

@@ -179,7 +179,8 @@ class GroundCloudCanvas(_PreviewSurface):
             tip += "\n" + self._owner_name
         self.setToolTip(tip)
 
-    def set_cloud(self, points, overlay=None, landmarks=(), origins=(), *, landmark_name=""):
+    def set_cloud(self, points, overlay=None, landmarks=(), origins=(), *,
+                  landmark_name="", empty_message=None):
         points = np.asarray(points, dtype=np.float64)
         self._points = points if points.ndim == 2 and points.shape[1:] == (3,) else np.empty((0, 3))
         self._overlay = np.asarray(overlay, dtype=np.float64) if overlay is not None else np.empty((0, 3))
@@ -194,7 +195,7 @@ class GroundCloudCanvas(_PreviewSurface):
               for cloud in (self._points, self._overlay)),
             *(math.hypot(*origin) for _name, origin, _color in self._origins),
         )
-        self._message = "" if len(self._points) else tr("等待点云…")
+        self._message = "" if len(self._points) else (empty_message or tr("等待点云…"))
         self.update()
 
     def set_marking(self, enabled):
@@ -450,7 +451,8 @@ class MappingDialog(QDialog):
         self._compare_btn.setEnabled(False)
         root.addLayout(mark_controls)
 
-        self._mark_reference_check = QCheckBox(tr("查看参考设备点云"))
+        self._mark_reference_check = QCheckBox(tr("交换左右设备视图"))
+        self._mark_reference_check.setToolTip(tr("交换两张设备点云图的左右位置"))
         self._mark_reference_check.toggled.connect(self._update_mark_views)
         root.addWidget(self._mark_reference_check)
 
@@ -515,6 +517,12 @@ class MappingDialog(QDialog):
         self._mark_canvas = GroundCloudCanvas()
         self._mark_canvas.landmark_clicked.connect(self._on_landmark_clicked)
         mark_column.addWidget(self._mark_canvas)
+        peer_column = QVBoxLayout()
+        self._peer_title = QLabel()
+        self._peer_title.setWordWrap(True)
+        peer_column.addWidget(self._peer_title)
+        self._peer_canvas = GroundCloudCanvas()
+        peer_column.addWidget(self._peer_canvas)
         comparison_column = QVBoxLayout()
         self._comparison_title = QLabel()
         self._comparison_title.setWordWrap(True)
@@ -527,6 +535,7 @@ class MappingDialog(QDialog):
         self._comparison_canvas = GroundCloudCanvas()
         comparison_column.addWidget(self._comparison_canvas)
         canvases.addLayout(mark_column, 1)
+        canvases.addLayout(peer_column, 1)
         canvases.addLayout(comparison_column, 1)
         root.addLayout(canvases)
 
@@ -706,6 +715,22 @@ class MappingDialog(QDialog):
     def _display_landmark_key(self, pair):
         return pair if self._display_robot_id() == pair[0] else pair[::-1]
 
+    def _paired_robot_ids(self):
+        reference_id = self._reference_combo.currentData()
+        current_id = self._mark_robot_id
+        if (reference_id and current_id and reference_id != current_id
+                and reference_id in self._selected_robot_ids
+                and current_id in self._selected_robot_ids):
+            return reference_id, current_id
+        return None
+
+    def _peer_device_id(self):
+        pair = self._paired_robot_ids()
+        if pair is None:
+            return None
+        display = self._display_robot_id()
+        return pair[1] if display == pair[0] else pair[0]
+
     @staticmethod
     def _map_robot_center(point_map):
         if point_map is None:
@@ -785,6 +810,7 @@ class MappingDialog(QDialog):
             self._mark_canvas.set_cloud(points, landmarks=marks, origins=origins,
                                         landmark_name=peer_name)
             self._mark_number.setMaximum(len(marks) + 1)
+        self._update_peer_view()
         self._update_comparison_view()
         self._mark_robot_combo.setEnabled(not self._active_robot_ids and not motion_active
                                           and bool(self._mark_robot_id))
@@ -979,7 +1005,8 @@ class MappingDialog(QDialog):
         if frame_id in _REGISTERED_FRAMES:
             self._preview_history.setdefault(robot_id, deque(maxlen=10)).append((points, frame))
         self._preview_frames[robot_id] = (points, frame)
-        if robot_id == self._display_robot_id() or first_scan:
+        if (robot_id in (self._display_robot_id(), self._peer_device_id())
+                or first_scan):
             self._update_mark_views()
         if first_scan:
             logger.info("pointcloud_preview_first_frame device=%s name=%r points=%d frame=%r",
@@ -1579,8 +1606,6 @@ class MappingDialog(QDialog):
         elif self._pair_edges:
             correction = _connected_poses(self._pair_edges, reference_id).get(robot_id)
         if correction is None:
-            if self._show_peer_cloud(pair):
-                return
             self._clear_comparison()
             return
         reference_name, current_name = map(self._robot_name, pair)
@@ -1610,27 +1635,40 @@ class MappingDialog(QDialog):
             reference_points, overlay=transform_points(source, correction),
             origins=origins)
 
-    def _show_peer_cloud(self, pair):
-        """Show the other selected device while no relative pose exists yet."""
-        reference_id, robot_id = pair
-        peer_id = (robot_id if self._display_robot_id() == reference_id
-                   else reference_id)
-        peer_map = self._capture_maps.get(peer_id)
-        if peer_map is None or not getattr(peer_map, "point_count", 0):
-            return False
+    def _update_peer_view(self):
+        """Show the second device on the left, separate from the result pane."""
+        peer_id = self._peer_device_id()
+        if peer_id is None:
+            self._peer_title.setText(tr("另一台设备点云"))
+            self._peer_canvas.set_owner_name("")
+            self._peer_canvas.set_cloud(np.empty((0, 3)))
+            self._peer_canvas.set_marking(False)
+            return
+        points = np.empty((0, 3))
+        robot_center = None
+        scanning = (self._active_robot_ids
+                    or (len(self._selected_robot_ids) == 1
+                        and peer_id in self._scan_maps))
+        point_map = (self._scan_maps if scanning else self._capture_maps).get(peer_id)
+        if self._preview_ids:
+            if peer_id in self._preview_frames:
+                points, frame = self._preview_frames[peer_id]
+                robot_center = self._frame_robot_center(frame)
+        elif point_map:
+            points = point_map.snapshot()
+            robot_center = self._map_robot_center(point_map)
         name = self._robot_name(peer_id)
-        self._comparison_title.setText(tr(
-            "另一台设备点云：{name}（尚未配准）\n"
-            "左图为当前显示设备；估算设备位置后，这里切换为配准对比。",
-            name=name))
-        self._comparison_canvas.set_owner_name(tr("{name} · 原始点云", name=name))
-        self._comparison_canvas.set_cloud(peer_map.snapshot())
-        return True
+        self._peer_title.setText(tr("另一台设备点云：{name}", name=name))
+        self._peer_canvas.set_owner_name(name)
+        origins = ((name, robot_center, "#a6e3a1"),) if robot_center is not None else ()
+        self._peer_canvas.set_cloud(points, origins=origins)
+        self._peer_canvas.set_marking(False)
 
     def _clear_comparison(self):
-        self._comparison_title.setText(tr("三维配准对比"))
+        self._comparison_title.setText(tr("配准结果"))
         self._comparison_canvas.set_owner_name("")
-        self._comparison_canvas.set_cloud(np.empty((0, 3)))
+        self._comparison_canvas.set_cloud(
+            np.empty((0, 3)), empty_message=tr("等待配准结果"))
 
     def _pending_alignment(self):
         if not self._pair_root:
