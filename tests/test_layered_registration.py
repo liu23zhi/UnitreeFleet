@@ -75,7 +75,7 @@ class LayeredRegistrationTests(unittest.TestCase):
     def test_different_crops_of_real_scan_recover_known_transform(self):
         # Different points and opposite crops of ONE scan: truth is imposed here,
         # not inferred from the names or body centers of the archived robots.
-        path = (Path(__file__).parent / 'testdata' / 'pointcloud' /
+        path = (Path(__file__).parent / 'testdata' / 'pointcloud_archive' /
                 'live-20261129-181805-side-by-side' / '02-cloud.pcd')
         with path.open(encoding='ascii') as f:
             for header in f:

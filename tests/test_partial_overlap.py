@@ -11,7 +11,7 @@ class PartialOverlapTests(unittest.TestCase):
     def test_opposite_diagonal_crops_do_not_choose_the_wrong_side_of_the_room(self):
         # The real robots have no surveyed relative pose. Use disjoint returns
         # from ONE of them and apply a known transformation only to the target.
-        path = (Path(__file__).parent / 'testdata' / 'pointcloud' /
+        path = (Path(__file__).parent / 'testdata' / 'pointcloud_archive' /
                 'live-20261129-193210-side-by-side-reversed' / '02-cloud.pcd')
         with path.open(encoding='ascii') as stream:
             for header in stream:

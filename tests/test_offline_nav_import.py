@@ -19,7 +19,7 @@ class NavImportTests(unittest.TestCase):
     def test_real_pcd_conversion_round_trip(self):
         from offline_nav_import import convert_pcd
         from offline_nav_map import load_map
-        pcd, = (Path(__file__).parent / "testdata" / "pointcloud" /
+        pcd, = (Path(__file__).parent / "testdata" / "pointcloud_archive" /
                 "live-20261129-181108-side-by-side").glob("01-*.pcd")
         with tempfile.TemporaryDirectory() as td:
             output = Path(td) / "floor.json"

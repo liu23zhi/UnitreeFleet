@@ -26,7 +26,7 @@ def main():
     parser.add_argument('new_directory',type=Path)
     d=parser.parse_args().new_directory
     d.mkdir(parents=False,exist_ok=False)
-    fixture=Path(__file__).resolve().parents[1]/'tests/testdata/pointcloud/live-20261129-181805-side-by-side/02-cloud.pcd'
+    fixture=Path(__file__).resolve().parents[1]/'tests/testdata/pointcloud_archive/live-20261129-181805-side-by-side/02-cloud.pcd'
     xyz=PointCloudMap.from_pcd(fixture).snapshot()
     ids=np.random.default_rng(1368).permutation(len(xyz))
     map_points,robot_points=xyz[ids[:18000]],xyz[ids[18000:36000]]

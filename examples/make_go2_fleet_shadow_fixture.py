@@ -33,7 +33,7 @@ _MEMBERS = ("A", "B")
 _ROLES = ("feedback", "avoidance", "obstacle", "channel")
 _TICKS = tuple(10 * _NS + i * 100_000_000 for i in range(1, 6))
 _FAULT_NS = _TICKS[1]
-_FIXTURE = (Path(__file__).resolve().parents[1] / "tests/testdata/pointcloud" /
+_FIXTURE = (Path(__file__).resolve().parents[1] / "tests/testdata/pointcloud_archive" /
             "live-20261129-181805-side-by-side" / "02-cloud.pcd")
 
 

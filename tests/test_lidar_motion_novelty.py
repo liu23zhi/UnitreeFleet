@@ -10,7 +10,7 @@ from lidar_mapping import PointCloudMap, localize_planar_candidates
 class MotionNoveltyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        path=(Path(__file__).parent/'testdata'/'pointcloud'/
+        path=(Path(__file__).parent/'testdata'/'pointcloud_archive'/
               'live-20261129-193210-side-by-side-reversed'/'01-cloud.pcd')
         cls.scene=PointCloudMap.from_pcd(path).snapshot()
         cls.seeds=((0.,0.,0.,0.),(1.8,-1.5,0.,1.4))

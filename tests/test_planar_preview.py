@@ -12,7 +12,7 @@ import lidar_mapping as lm
 
 class PlanarPreviewTests(unittest.TestCase):
     def test_archived_floor_dominated_pair_offers_only_reviewable_positions(self):
-        f = (Path(__file__).parent / 'testdata' / 'pointcloud' / 'live-20261129-131922')
+        f = (Path(__file__).parent / 'testdata' / 'pointcloud_archive' / 'live-20261129-131922')
         devices = json.loads((f/'metadata.json').read_text())['devices']
         names = ('学校的', '宇凡的')
         clouds = [lm.PointCloudMap.from_pcd(f/devices[n]['file']).snapshot() for n in names]

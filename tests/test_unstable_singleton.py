@@ -9,7 +9,7 @@ import lidar_mapping as lm
 
 class UnstableSingletonTests(unittest.TestCase):
     def test_sibling_captures_reject_only_the_unstable_unique_position(self):
-        archive = Path(__file__).parent / 'testdata' / 'pointcloud' / 'live-20261129-162027'
+        archive = Path(__file__).parent / 'testdata' / 'pointcloud_archive' / 'live-20261129-162027'
         for stage, expected in [('last-preview', 0), ('static-capture', 1)]:
             with self.subTest(stage=stage):
                 metadata_path, = archive.glob(f'*/{stage}/metadata.json')

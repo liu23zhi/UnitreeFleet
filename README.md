@@ -144,7 +144,7 @@ python -m offline_nav_dialog examples/offline_navigation_demo.json
 已有 ASCII XYZ 点云可转成水平单层的**地图草图**。必须提供输入坐标系下的地面高度，不默认 Z=0。例如对仓库这份采集使用近似 -0.25 m，仅供离线检查：
 
 ```bash
-python -m offline_nav_import tests/testdata/pointcloud/live-20261129-181108-side-by-side/01-cloud.pcd draft.json --floor-z=-0.25 --map-id=181108-review --resolution=0.30
+python -m offline_nav_import tests/testdata/pointcloud_archive/live-20261129-181108-side-by-side/01-cloud.pcd draft.json --floor-z=-0.25 --map-id=181108-review --resolution=0.30
 python -m offline_nav_dialog draft.json
 ```
 

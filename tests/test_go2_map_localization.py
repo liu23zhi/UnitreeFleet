@@ -77,7 +77,7 @@ class MapLocalizationTests(unittest.TestCase):
         cls.tmp=tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         folder=Path(cls.tmp.name)
-        p=Path(__file__).parent/'testdata/pointcloud/live-20261129-181805-side-by-side/02-cloud.pcd'
+        p=Path(__file__).parent/'testdata/pointcloud_archive/live-20261129-181805-side-by-side/02-cloud.pcd'
         xyz=PointCloudMap.from_pcd(p).snapshot()
         # Single-robot archive with disjoint row sets; imposed map transform is known.
         perm=np.random.default_rng(1368).permutation(len(xyz))

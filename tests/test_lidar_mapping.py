@@ -127,7 +127,7 @@ class LidarMappingTests(unittest.TestCase):
     def test_live_candidate_refines_supported_directions_without_moving_to_the_other_side(self):
         from lidar_mapping import refine_planar_alignment, refine_planar_candidate
 
-        root = Path(__file__).parent / "testdata" / "pointcloud"
+        root = Path(__file__).parent / "testdata" / "pointcloud_archive"
         cases = (
             ("live-20261129-190911-refine", ("5403fc59", "5c2cd5b1"),
              (-0.54152286, -0.10235547, 0.0, -0.04092675)),
@@ -155,7 +155,7 @@ class LidarMappingTests(unittest.TestCase):
     def test_live_reversed_pair_prefers_and_refines_the_structure_supported_pose(self):
         from lidar_mapping import refine_planar_candidate
 
-        root = (Path(__file__).parent / "testdata" / "pointcloud"
+        root = (Path(__file__).parent / "testdata" / "pointcloud_archive"
                 / "live-20261129-193210-side-by-side-reversed")
         capture = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
         names = ("学校的", "宇凡的")
@@ -176,7 +176,7 @@ class LidarMappingTests(unittest.TestCase):
         self.assertLess(abs(math.degrees(result.pose[3])), 15)
 
     def test_live_sparse_overlap_returns_a_reciprocally_supported_candidate(self):
-        root = Path(__file__).parent / "testdata" / "pointcloud" / "live-20261129-194749-static"
+        root = Path(__file__).parent / "testdata" / "pointcloud_archive" / "live-20261129-194749-static"
         capture = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
         devices = ("学校的", "宇凡的")
         source, target = (PointCloudMap.from_pcd(root / capture["clouds"][name]["file"]).snapshot()
@@ -194,7 +194,7 @@ class LidarMappingTests(unittest.TestCase):
     def test_live_side_by_side_alignment_survives_switching_the_reference(self):
         from lidar_mapping import refine_planar_candidate
 
-        root = (Path(__file__).parent / "testdata" / "pointcloud"
+        root = (Path(__file__).parent / "testdata" / "pointcloud_archive"
                 / "live-20261129-201737-side-by-side-reversed")
         capture = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
         devices = ("学校的", "宇凡的")
@@ -358,7 +358,7 @@ class LidarMappingTests(unittest.TestCase):
         self.assertAlmostEqual(estimate[3], pose[3], delta=math.radians(2.0))
 
     def test_live_pcd_estimate_with_distinct_robots_rejects_floor_dominated_matches(self):
-        root = (Path(__file__).parent / "testdata" / "pointcloud"
+        root = (Path(__file__).parent / "testdata" / "pointcloud_archive"
                 / "live-20261129-131922")
         devices = json.loads((root / "metadata.json").read_text(encoding="utf-8"))["devices"]
         school, yufan = (devices[name] for name in ("学校的", "宇凡的"))
@@ -435,7 +435,7 @@ class LidarMappingTests(unittest.TestCase):
     def test_live_side_by_side_capture_prefers_the_observed_lateral_position(self):
         from lidar_mapping import _registration_normals
 
-        root = Path(__file__).parent / "testdata" / "pointcloud"
+        root = Path(__file__).parent / "testdata" / "pointcloud_archive"
         for fixture in ("live-20261129-181108-side-by-side", "live-20261129-181805-side-by-side"):
             folder = root / fixture
             capture = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
