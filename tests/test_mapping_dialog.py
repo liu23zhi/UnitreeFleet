@@ -477,6 +477,30 @@ class MappingDialogTests(unittest.TestCase):
         self.assertIn("设备甲", self.dialog._comparison_canvas._owner_name)
         self.assertIn("设备丙", self.dialog._comparison_canvas._owner_name)
 
+    def test_two_selected_captured_clouds_show_side_by_side_before_alignment(self):
+        for robot_id, name in (("go2-a", "设备甲"), ("go2-b", "设备乙")):
+            self._add_mock_robot(robot_id, name)
+            self.dialog._target_rows[robot_id][0].setChecked(True)
+        dialog = self.dialog
+        first = PointCloudMap(voxel_size=None, points=[[1.0, 0.0, 0.0]])
+        second = PointCloudMap(voxel_size=None, points=[[2.0, 0.0, 0.0]])
+        dialog._capture_maps = {"go2-a": first, "go2-b": second}
+        dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData("go2-a"))
+        dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("go2-b"))
+        dialog._update_mark_views()
+
+        self.assertEqual(dialog._mark_canvas._owner_name, "设备乙")
+        self.assertEqual(dialog._comparison_canvas._owner_name, "设备甲 · 原始点云")
+        self.assertIn("尚未配准", dialog._comparison_title.text())
+        np.testing.assert_allclose(dialog._mark_canvas._points, second.snapshot())
+        np.testing.assert_allclose(dialog._comparison_canvas._points, first.snapshot())
+
+        dialog._mark_reference_check.click()
+        self.assertEqual(dialog._mark_canvas._owner_name, "设备甲")
+        self.assertEqual(dialog._comparison_canvas._owner_name, "设备乙 · 原始点云")
+        np.testing.assert_allclose(dialog._mark_canvas._points, first.snapshot())
+        np.testing.assert_allclose(dialog._comparison_canvas._points, second.snapshot())
+
     def test_pair_guesses_display_named_origins_and_chain_to_first_reference(self):
         for robot_id, name in (("a", "设备甲"), ("b", "设备乙"), ("c", "设备丙")):
             self._add_mock_robot(robot_id, name)

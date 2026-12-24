@@ -1521,6 +1521,8 @@ class MappingDialog(QDialog):
         elif self._pair_edges:
             correction = _connected_poses(self._pair_edges, reference_id).get(robot_id)
         if correction is None:
+            if self._show_peer_cloud(pair):
+                return
             self._clear_comparison()
             return
         reference_name, current_name = map(self._robot_name, pair)
@@ -1549,6 +1551,23 @@ class MappingDialog(QDialog):
         self._comparison_canvas.set_cloud(
             reference_points, overlay=transform_points(source, correction),
             origins=origins)
+
+    def _show_peer_cloud(self, pair):
+        """Show the other selected device while no relative pose exists yet."""
+        reference_id, robot_id = pair
+        peer_id = (robot_id if self._display_robot_id() == reference_id
+                   else reference_id)
+        peer_map = self._capture_maps.get(peer_id)
+        if peer_map is None or not getattr(peer_map, "point_count", 0):
+            return False
+        name = self._robot_name(peer_id)
+        self._comparison_title.setText(tr(
+            "另一台设备点云：{name}（尚未配准）\n"
+            "左图为当前显示设备；估算设备位置后，这里切换为配准对比。",
+            name=name))
+        self._comparison_canvas.set_owner_name(tr("{name} · 原始点云", name=name))
+        self._comparison_canvas.set_cloud(peer_map.snapshot())
+        return True
 
     def _clear_comparison(self):
         self._comparison_title.setText(tr("三维配准对比"))
