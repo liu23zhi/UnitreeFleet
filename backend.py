@@ -70,6 +70,11 @@ _FORMATION_ALIGN_MIN_SPEED_MPS = 0.12
 _FORMATION_ALIGN_YAW_RATE_RAD_S = 0.25
 _FORMATION_ALIGN_STALL_S = 5.0
 _FORMATION_LOG_INTERVAL_S = 1.0
+# Continuous Go2 locomotion is driven over the same virtual-controller topic
+# as the manual joystick.  The one-shot SPORT_CMD.Move stream can keep
+# returning locally while the robot stops producing locomotion part-way.
+_FORMATION_JOYSTICK_YAW_RATE_RAD_S = 0.45
+_FORMATION_JOYSTICK_INTERVAL_S = 0.05
 # Idle point-cloud refresh for the manual formation hold.  Only small,
 # physically plausible corrections are accepted, and only while every robot is
 # stationary and the LiDAR stream is free for passive preview.
@@ -2028,6 +2033,9 @@ class RobotManager(QObject):
         for rid, pub in state["pubs"].items():
             if pub.channel.readyState == "open" and self._may_cleanup_motion(state["motion_tickets"][rid]):
                 try:
+                    pub.publish_without_callback(
+                        RTC_TOPIC["WIRELESS_CONTROLLER"],
+                        {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "keys": 0})
                     self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
                 except Exception:
                     logger.debug("多机停止指令发送失败", exc_info=True)
@@ -2314,7 +2322,7 @@ class RobotManager(QObject):
         formation_commands = {}
 
         while True:
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(_FORMATION_JOYSTICK_INTERVAL_S)
             now = loop.time()
             context_ok = self.motion_context_current(state["motion_tickets"])
             intent_ok = self._motion.intent(("hold", state["hold_id"])) == state["intent"]
@@ -2367,6 +2375,7 @@ class RobotManager(QObject):
                 active_formation_revision = None
                 active_formation_slots = {}
                 formation_waiting = False
+                self._stop_manual_hold_group(state)
                 await set_formation_avoidance(False)
                 logger.info(
                     "主界面队形退出，恢复普通相对位置修正 reference=%s result=input_cancelled",
@@ -2450,6 +2459,9 @@ class RobotManager(QObject):
                     }
                     logger.info(
                         "主界面队形接管控制 reference=%s：普通相对位置修正已暂停",
+                        leader)
+                    logger.info(
+                        "主界面队形运动通道 reference=%s channel=wireless_joystick",
                         leader)
                     logger.info(
                         "主界面队形自动调整开始 reference=%s mode=%s slots=%s "
@@ -2599,12 +2611,12 @@ class RobotManager(QObject):
                 state["moving"] = True
                 formation_commands = dict(commands)
                 for rid, command in commands.items():
+                    payload = self._formation_joystick_payload(command)
                     if not self._motion.dispatch(
                             self._group_dispatch_set(state["motion_tickets"]),
                             self._motion_conn,
-                            lambda rid=rid, command=command: self._send_precision_command(
-                                pubs[rid], SPORT_CMD["Move"],
-                                dict(zip(("x", "y", "z"), command))),
+                            lambda pub=pubs[rid], payload=payload: pub.publish_without_callback(
+                                RTC_TOPIC["WIRELESS_CONTROLLER"], payload),
                             intent=(("hold", state["hold_id"]), state["intent"])):
                         logger.warning(
                             "主界面队形指令被拒绝 reference=%s hold=%s robot=%s command=%r "
@@ -2702,9 +2714,10 @@ class RobotManager(QObject):
                 if rid != leader:
                     command = formation_drive_velocity(
                         poses[rid], targets[rid], poses[leader], drive, _FORMATION_MAX_SPEED_MPS)
+                payload = self._formation_joystick_payload(command)
                 if not self._motion.dispatch(self._group_dispatch_set(state["motion_tickets"]), self._motion_conn, lambda:
-                        self._send_precision_command(pubs[rid], SPORT_CMD["Move"],
-                                                     dict(zip(("x", "y", "z"), command))),
+                        pubs[rid].publish_without_callback(
+                            RTC_TOPIC["WIRELESS_CONTROLLER"], payload),
                         intent=(("hold", state["hold_id"]), state["intent"])):
                     raise RuntimeError(_t("控制任务已取消或连接已变化"))
 
@@ -4039,6 +4052,21 @@ class RobotManager(QObject):
         await asyncio.sleep(0.3)
         await self._send_sport_cmd_ff_async(go2_ids, SPORT_CMD["RecoveryStand"], None,
                                             tickets=stop_context, stopping=True)
+
+    @staticmethod
+    def _formation_joystick_payload(command):
+        """Translate a body-frame metre/second command to the Go2 stick topic."""
+        forward, lateral_left, yaw_rate = (float(value) for value in command)
+        linear_scale = _FORMATION_CRUISE_SPEED_MPS
+        yaw_scale = _FORMATION_JOYSTICK_YAW_RATE_RAD_S
+        lx = -lateral_left / linear_scale
+        ly = forward / linear_scale
+        magnitude = math.hypot(lx, ly)
+        if magnitude > 1.0:
+            lx /= magnitude
+            ly /= magnitude
+        rx = max(-1.0, min(1.0, -yaw_rate / yaw_scale))
+        return {"lx": lx, "ly": ly, "rx": rx, "ry": 0.0, "keys": 0}
 
     @staticmethod
     def _send_precision_command(pub, api_id: int, parameter=None):

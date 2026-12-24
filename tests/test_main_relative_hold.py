@@ -68,6 +68,19 @@ class MainRelativeHoldTests(unittest.TestCase):
             and data["header"]["identity"]["api_id"] == api_id
         ]
 
+    def _hold_commands(self, robot_id):
+        entries = self.robots[robot_id].conn.datachannel.pub_sub.published
+        result = []
+        for topic, data, *_ in entries:
+            if topic != RTC_TOPIC["WIRELESS_CONTROLLER"]:
+                continue
+            result.append({
+                "x": data.get("ly", 0.0) * backend._FORMATION_CRUISE_SPEED_MPS,
+                "y": -data.get("lx", 0.0) * backend._FORMATION_CRUISE_SPEED_MPS,
+                "z": -data.get("rx", 0.0) * backend._FORMATION_JOYSTICK_YAW_RATE_RAD_S,
+            })
+        return result
+
     def _start_idle_calibrated_hold(self):
         self.manager.set_ground_alignment(
             "reference",
@@ -270,12 +283,12 @@ class MainRelativeHoldTests(unittest.TestCase):
         while time.monotonic() < deadline:
             self._publish_pose("reference")
             self._publish_pose("follower", y=-0.18)
-            if self._sport_payloads("follower", SPORT_CMD["Move"]):
+            if self._hold_commands("follower"):
                 break
             time.sleep(0.02)
 
-        self.assertGreater(self._sport_payloads("reference", SPORT_CMD["Move"])[-1]["x"], 0)
-        follower_move = self._sport_payloads("follower", SPORT_CMD["Move"])[-1]
+        self.assertGreater(self._hold_commands("reference")[-1]["x"], 0)
+        follower_move = self._hold_commands("follower")[-1]
         self.assertGreater(follower_move["x"], 0)
         self.assertGreater(follower_move["y"], 0)
 
@@ -304,15 +317,15 @@ class MainRelativeHoldTests(unittest.TestCase):
         startup.result(timeout=2)
 
         def drive_at_positions(leader_x, follower_x, throttle=1.0):
-            previous_count = len(self._sport_payloads("follower", SPORT_CMD["Move"]))
+            previous_count = len(self._hold_commands("follower"))
             deadline = time.monotonic() + 0.4
             while time.monotonic() < deadline:
                 self._publish_pose("reference", x=leader_x)
                 self._publish_pose("follower", x=follower_x)
                 self.manager.update_manual_relative_position_input(ids, 0, throttle, 0).result(timeout=1)
-                follower_commands = self._sport_payloads("follower", SPORT_CMD["Move"])
+                follower_commands = self._hold_commands("follower")
                 if len(follower_commands) > previous_count:
-                    return (self._sport_payloads("reference", SPORT_CMD["Move"])[-1]["x"],
+                    return (self._hold_commands("reference")[-1]["x"],
                             follower_commands[-1]["x"])
                 time.sleep(0.01)
             self.fail("manual hold did not publish motion commands")
@@ -327,7 +340,9 @@ class MainRelativeHoldTests(unittest.TestCase):
         self.assertAlmostEqual(normal, 0.60)
         self.assertAlmostEqual(aligned_follower, normal)
         self.assertAlmostEqual(cruise, normal)
-        self.assertGreater(catching_up, normal)
+        # The virtual joystick saturates at full stick; a lagging follower
+        # catches up because the leader is slowed, not by exceeding full stick.
+        self.assertGreaterEqual(catching_up, cruise)
         self.assertLessEqual(catching_up, 0.75)
         self.assertGreater(normal, slower)
         self.assertGreater(slower, paused)
@@ -382,7 +397,7 @@ class MainRelativeHoldTests(unittest.TestCase):
         self.assertNotIn("manual", self.manager._relative_position_hold_tasks)
         for rid in ids:
             self.assertNotIn(topic, self.robots[rid].conn.datachannel.pub_sub.subscriptions)
-            self.assertTrue(self._sport_payloads(rid, SPORT_CMD["Move"]))
+            self.assertTrue(self._hold_commands(rid))
             self.assertTrue(self._sport_payloads(rid, SPORT_CMD["StopMove"]))
         self.assertFalse(self._sport_payloads("reference", SPORT_CMD["Damp"]))
 

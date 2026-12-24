@@ -16,6 +16,7 @@ with patch("logging.handlers.RotatingFileHandler",
            return_value=logging.NullHandler()):
     from backend import (
         ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager,
+        _FORMATION_CRUISE_SPEED_MPS, _FORMATION_JOYSTICK_YAW_RATE_RAD_S,
     )
 from go2_avoidance import AvoidanceState
 from unitree_webrtc_connect.constants import RTC_TOPIC, SPORT_CMD
@@ -70,14 +71,28 @@ class FormationAlignmentTests(unittest.TestCase):
             },
         }}})
 
-    def _moves(self, robot_id):
+    def _wireless(self, robot_id):
         entries = self.robots[robot_id].conn.datachannel.pub_sub.published
+        return [data for topic, data, *_ in entries
+                if topic == RTC_TOPIC["WIRELESS_CONTROLLER"]]
+
+    def _moves(self, robot_id):
+        # Decode the virtual-controller payloads back to body-frame command
+        # units so the existing closed-loop assertions exercise the new channel.
         result = []
-        for topic, data, *_ in entries:
-            if (topic == RTC_TOPIC["SPORT_MOD"]
-                    and data["header"]["identity"]["api_id"] == SPORT_CMD["Move"]):
-                result.append(json.loads(data["parameter"]))
+        for data in self._wireless(robot_id):
+            result.append({
+                "x": data.get("ly", 0.0) * _FORMATION_CRUISE_SPEED_MPS,
+                "y": -data.get("lx", 0.0) * _FORMATION_CRUISE_SPEED_MPS,
+                "z": -data.get("rx", 0.0) * _FORMATION_JOYSTICK_YAW_RATE_RAD_S,
+            })
         return result
+
+    def _sport_moves(self, robot_id):
+        entries = self.robots[robot_id].conn.datachannel.pub_sub.published
+        return [data for topic, data, *_ in entries
+                if (topic == RTC_TOPIC["SPORT_MOD"]
+                    and data["header"]["identity"]["api_id"] == SPORT_CMD["Move"])]
 
     def _wait_until(self, predicate, *, reference=(0.0, 0.0, 0.0),
                     follower=(0.0, 0.0, 0.0), timeout=2.0):
@@ -120,6 +135,8 @@ class FormationAlignmentTests(unittest.TestCase):
             self.assertIsNotNone(move)
             self.assertLess(move["y"], -0.05)
             self.assertEqual(self._moves("reference"), [])
+            self.assertTrue(self._wireless("follower"))
+            self.assertEqual(self._sport_moves("follower"), [])
 
             self.assertTrue(self._wait_until(
                 lambda: (state := self.manager._manual_hold_state) is not None
@@ -128,6 +145,8 @@ class FormationAlignmentTests(unittest.TestCase):
                 follower=(0.0, -0.5, 0.0)))
             state = self.manager._manual_hold_state
             self.assertEqual(state["formation_result"], "aligned")
+            self.assertEqual(self._wireless("follower")[-1],
+                             {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "keys": 0})
 
     def test_formation_temporarily_disables_and_restores_follower_avoidance(self):
         class Session:
@@ -211,6 +230,7 @@ class FormationAlignmentTests(unittest.TestCase):
         self.assertIn("主界面队形自动调整开始", text)
         self.assertIn("主界面队形接管控制", text)
         self.assertIn("普通相对位置修正已暂停", text)
+        self.assertIn("channel=wireless_joystick", text)
         self.assertIn("主界面队形跟踪", text)
         self.assertIn("followers=", text)
         self.assertIn("主界面队形自动调整完成", text)
