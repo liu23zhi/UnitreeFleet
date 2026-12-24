@@ -1671,6 +1671,11 @@ def _estimate_pair(source_points, target_points, centers, *, review):
         if promoted is not None:
             candidates = (promoted,)
             reciprocal = True
+    if review and not reciprocal and centers is not None and len(candidates) == 1:
+        reciprocal_poses = set(diagnostics.get("reciprocal_coarse_poses", ())) \
+            if diagnostics is not None else set()
+        if candidates[0] in reciprocal_poses:
+            reciprocal = True
     if review and not reciprocal and centers is not None and candidates:
         weak = set(diagnostics.get("weak_poses", ())) if diagnostics is not None else set()
         if len(candidates) > 1 or any(pose in weak for pose in candidates):
@@ -2088,6 +2093,7 @@ def _estimate_planar_candidates_raw(full_source, full_target, *, robot_centers=N
         candidates = elevated_candidates
     elif robot_centers is not None and precise_distinct:
         candidates = precise_distinct
+    reciprocal_coarse_poses = []
     if not candidates and min_elevated_overlap and not structure_search:
         # A different crop can weaken each individual score. In that case
         # require an independently seeded reverse match before showing a preview.
@@ -2123,6 +2129,7 @@ def _estimate_planar_candidates_raw(full_source, full_target, *, robot_centers=N
                     if return_error <= 0.25 and yaw_error <= math.radians(8):
                         candidates.append(pose)
                         accepted_centers.append(moved[0, :2])
+                        reciprocal_coarse_poses.append(pose)
                         logger.info(
                             "点云位置估算 attempt=%s reciprocal_coarse pose=%s return_m=%.3f return_yaw_deg=%.2f",
                             attempt, pose, return_error, math.degrees(yaw_error))
@@ -2153,6 +2160,10 @@ def _estimate_planar_candidates_raw(full_source, full_target, *, robot_centers=N
         if swapped:
             weak_poses = tuple(map(_inverse_planar_pose, weak_poses))
         diagnostics["weak_poses"] = weak_poses
+        reciprocal_poses = reciprocal_coarse_poses
+        if swapped:
+            reciprocal_poses = tuple(map(_inverse_planar_pose, reciprocal_poses))
+        diagnostics["reciprocal_coarse_poses"] = tuple(reciprocal_poses)
     return returned
 
 
