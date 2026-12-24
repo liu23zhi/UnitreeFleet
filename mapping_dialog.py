@@ -308,6 +308,7 @@ class MappingDialog(QDialog):
         self._pair_candidate = None
         self._pair_options = ()
         self._pair_provisional = False
+        self._pair_reciprocal = False
         self._pair_preview_reason = ""
         self._pair_attempt = None
         self._pair_refined = False
@@ -1213,6 +1214,8 @@ class MappingDialog(QDialog):
             solver = partial(solver, robot_centers=centers)
         elif seed_kind == "candidate":
             solver = refine_planar_candidate
+            if self._pair_reciprocal:
+                solver = partial(solver, reciprocal_verified=True)
         elif seed_kind == "markers":
             source_marks = tuple(self._landmarks[pair[::-1]])
             target_marks = tuple(self._landmarks[pair])
@@ -1333,9 +1336,10 @@ class MappingDialog(QDialog):
                   **fields, src=frames[0], dst=frames[1], x=pose[0], y=pose[1], z=pose[2])
 
     def _set_pair_options(self, pair=None, poses=(), attempt=None, *, refined=False, from_motion=False,
-                          provisional=False, reason=""):
+                          provisional=False, reason="", reciprocal=False):
         self._pair_options = poses
         self._pair_provisional = bool(poses and provisional)
+        self._pair_reciprocal = bool(poses and reciprocal and not self._pair_provisional)
         self._pair_preview_reason = reason if self._pair_provisional else ""
         self._pair_candidate = (*pair, poses[0]) if poses else None
         self._pair_attempt = attempt if poses else None
@@ -1374,6 +1378,9 @@ class MappingDialog(QDialog):
             result = future.result()
             if kind in ("pair", "refine"):
                 constrained = False
+                reciprocal = kind == "pair" and bool(getattr(result, "reciprocal", False))
+                preserve_reciprocal = (
+                    kind == "refine" and seed_kind == "candidate" and self._pair_reciprocal)
                 if seed_kind == "candidate" and result is not None:
                     constrained = result.constrained
                     result = result.pose
@@ -1397,7 +1404,8 @@ class MappingDialog(QDialog):
                     return True
                 if kind == "pair" or poses:
                     self._set_pair_options(context, poses, attempt, refined=kind == "refine",
-                                           provisional=provisional, reason=reason)
+                                           provisional=provisional, reason=reason,
+                                           reciprocal=reciprocal or preserve_reciprocal)
                 logger.info("pointcloud_alignment_finished attempt=%s kind=%s candidates=%d elapsed_s=%.2f",
                             attempt, kind, len(poses), monotonic() - started)
                 if not poses:
@@ -1418,7 +1426,10 @@ class MappingDialog(QDialog):
                         self._status.setText(tr(
                             "已精配准匹配稳定的方向，弱约束方向保留估算值。请对比点云后确认本组配准。"))
                     elif kind == "refine":
-                        self._status.setText(tr("精配准已完成，等待确认本组配准"))
+                        self._status.setText(
+                            tr("已通过双向互逆验证，弱约束方向保留估算值。请对比点云后确认本组配准。")
+                            if self._pair_reciprocal
+                            else tr("精配准已完成，等待确认本组配准"))
                     else:
                         offset = self._pair_center_offset(context, pose)
                         if offset is None:

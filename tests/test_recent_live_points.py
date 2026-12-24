@@ -12,6 +12,7 @@ from lidar_mapping import (
     estimate_planar_candidates,
     estimate_planar_preview,
     go2_centers_separated,
+    refine_planar_candidate,
     transform_points,
     _inverse_planar_pose,
     _reciprocal_provisional_pose,
@@ -79,6 +80,13 @@ class RecentLivePointCloudTests(unittest.TestCase):
         offset = transform_points([source_center], forward[0])[0] - target_center
         self.assertGreater(math.hypot(*offset[:2]), 0.6)
         self.assertLess(math.hypot(*offset[:2]), 1.5)
+
+        self.assertIsNone(refine_planar_candidate(source, target, forward[0]))
+        refined = refine_planar_candidate(
+            source, target, forward[0], reciprocal_verified=True)
+        self.assertIsNotNone(refined)
+        self.assertFalse(refined.constrained)
+        np.testing.assert_allclose(refined.pose, forward[0], atol=1e-9)
 
         preview = estimate_planar_preview(
             source, target, robot_centers=centers)

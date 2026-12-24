@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import QApplication
 
 from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotManager
 from lidar_frames import LidarFrameMetadata
-from lidar_mapping import PlanarPosePreview, PointCloudMap, transform_points
+from lidar_mapping import PlanarPosePreview, PlanarRegistration, PointCloudMap, transform_points
 from mapping_dialog import GroundCloudCanvas, MappingDialog
 
 
@@ -559,6 +559,40 @@ class MappingDialogTests(unittest.TestCase):
         dialog._discard_pair_btn.click()
         self.assertFalse(dialog._confirm_pair_btn.isEnabled())
         self.assertTrue(dialog._start_btn.isEnabled())
+
+    def test_reciprocal_pair_can_be_refined_without_planar_rank(self):
+        for robot_id in ("a", "b"):
+            self._add_mock_robot(robot_id, robot_id)
+            self.dialog._target_rows[robot_id][0].setChecked(True)
+        dialog = self.dialog
+        dialog._capture_maps = {
+            rid: PointCloudMap(points=[(0, 0, 0), (1, 0, 0), (0, 1, 0.2)])
+            for rid in ("a", "b")
+        }
+        centers = {"a": (0.2, 0.0, 0.3), "b": (0.8, 0.0, 0.3)}
+        for rid, cloud in dialog._capture_maps.items():
+            cloud.coordinate_frame = "odom"
+            cloud.capture_metadata = {"last": {"robot_center": centers[rid]}}
+        dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData("b"))
+        dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("a"))
+        dialog._update_mark_views()
+        pose = (0.0, 0.0, 0.0, 0.0)
+        with patch("mapping_dialog.estimate_planar_preview",
+                   return_value=PlanarPosePreview((pose,), reciprocal=True)):
+            dialog._guess_btn.click()
+            dialog._alignment_future.result(timeout=3)
+            dialog._poll_alignment()
+        self.assertTrue(dialog._pair_reciprocal)
+        self.assertFalse(dialog._pair_provisional)
+        with patch("mapping_dialog.refine_planar_candidate",
+                   return_value=PlanarRegistration(pose, False)) as refine:
+            dialog._compare_btn.click()
+            dialog._alignment_future.result(timeout=3)
+            dialog._poll_alignment()
+        self.assertTrue(refine.call_args.kwargs.get("reciprocal_verified"))
+        self.assertTrue(dialog._pair_refined)
+        self.assertTrue(dialog._confirm_pair_btn.isEnabled())
+        self.assertIn("双向互逆验证", dialog._status.text())
 
     def test_unreliable_pair_guess_cannot_be_confirmed(self):
         for robot_id in ("a", "b"):

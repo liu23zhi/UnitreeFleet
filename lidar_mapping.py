@@ -654,9 +654,33 @@ class PlanarRegistration:
     constrained: bool
 
 
-def refine_planar_candidate(source_points, target_points, initial_pose) -> PlanarRegistration | None:
-    """Refine a selected coarse pose, retaining any poorly observed component."""
-    return _refine_planar_alignment(source_points, target_points, initial_pose, allow_weak_axis=True)
+def refine_planar_candidate(source_points, target_points, initial_pose,
+                            *, reciprocal_verified=False) -> PlanarRegistration | None:
+    """Refine a selected coarse pose, retaining any poorly observed component.
+
+    A reciprocal-verified candidate already passed an independent reverse
+    search. If the shared surfaces cannot supply a second planar axis for
+    refinement, keep that verified seed instead of reporting a failed refine.
+    """
+    if not reciprocal_verified:
+        return _refine_planar_alignment(
+            source_points, target_points, initial_pose, allow_weak_axis=True)
+    reasons = []
+    alignment = _refine_planar_alignment(
+        source_points, target_points, initial_pose,
+        allow_weak_axis=True, on_reject=reasons.append)
+    if alignment is not None:
+        return alignment
+    if reasons == ["underconstrained_pose"]:
+        seed = np.asarray(initial_pose, dtype=np.float64).reshape(-1)
+        if seed.size == 4 and np.isfinite(seed).all():
+            pose = (float(seed[0]), float(seed[1]), float(seed[2]),
+                    math.remainder(float(seed[3]), math.tau))
+            logger.info(
+                "点云候选复核 attempt=%s fallback=reciprocal_verified_pose pose=%s",
+                registration_attempt.get(), pose)
+            return PlanarRegistration(pose, False)
+    return None
 
 
 def _planar_surface_models(source, target):
@@ -1531,6 +1555,7 @@ class PlanarPosePreview:
     poses: tuple[tuple[float, float, float, float], ...]
     provisional: bool = False
     reason: str = ""
+    reciprocal: bool = False
 
 
 def estimate_planar_preview(source_points, target_points, *, robot_centers=None) -> PlanarPosePreview:
@@ -1585,10 +1610,12 @@ def _estimate_pair(source_points, target_points, centers, *, review):
     kwargs = {"review_seeds": evidence} if evidence is not None else {}
     candidates = _estimate_planar_candidates_raw(
         source, target, robot_centers=centers, **kwargs)
+    reciprocal = False
     if not candidates and centers is not None and evidence:
         promoted = _reciprocal_provisional_pose(source, target, centers, evidence)
         if promoted is not None:
             candidates = (promoted,)
+            reciprocal = True
     if not candidates:
         if review:
             return (PlanarPosePreview(tuple(evidence), True, "underconstrained") if evidence
@@ -1605,7 +1632,7 @@ def _estimate_pair(source_points, target_points, centers, *, review):
         if _unstable_visibility_singleton(source, target, candidates[0], centers,
                                          _estimate_planar_candidates_raw, conflicting=conflict):
             return PlanarPosePreview(tuple(conflict or ()), bool(conflict), "unstable_singleton")
-    return PlanarPosePreview(candidates)
+    return PlanarPosePreview(candidates, reciprocal=reciprocal)
 
 
 def _reviewable_raised_fits(source, target, centers, poses):
