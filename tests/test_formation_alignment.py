@@ -17,6 +17,7 @@ with patch("logging.handlers.RotatingFileHandler",
     from backend import (
         ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager,
     )
+from go2_avoidance import AvoidanceState
 from unitree_webrtc_connect.constants import RTC_TOPIC, SPORT_CMD
 
 from test_relative_position_backend import _FakeRobot
@@ -127,6 +128,52 @@ class FormationAlignmentTests(unittest.TestCase):
                 follower=(0.0, -0.5, 0.0)))
             state = self.manager._manual_hold_state
             self.assertEqual(state["formation_result"], "aligned")
+
+    def test_formation_temporarily_disables_and_restores_follower_avoidance(self):
+        class Session:
+            def __init__(self):
+                self.state = AvoidanceState(True, True, "verified")
+                self.calls = []
+
+            async def configure(self, enabled):
+                self.calls.append(enabled)
+                self.state = AvoidanceState(enabled, enabled, "verified")
+                return self.state
+
+        sessions = {}
+        for rid, robot in self.robots.items():
+            session = Session()
+            robot._avoidance_session = session
+            robot._avoidance_conn = robot.conn
+            sessions[rid] = session
+        layout = {
+            "reference": (0.0, 0.0, 0.0),
+            "follower": (0.0, 0.5, 0.0),
+        }
+        with patch.multiple(
+                "backend",
+                _AUTO_CORRECTION_IDLE_S=1000.0,
+                _AUTO_CORRECTION_INTERVAL_S=1000.0):
+            startup = self.manager.start_manual_formation(
+                self.ids, layout=layout, disable_avoidance=True)
+            self._wait_for_subscriptions()
+            self._publish_pose("reference")
+            self._publish_pose("follower")
+            self.assertEqual(startup.result(timeout=2), "manual")
+            deadline = time.monotonic() + 2.0
+            while (time.monotonic() < deadline
+                   and not sessions["follower"].calls):
+                self._publish_pose("reference")
+                self._publish_pose("follower")
+                time.sleep(0.02)
+            self.assertEqual(sessions["follower"].calls, [False])
+            self.assertEqual(sessions["reference"].calls, [])
+            self.assertTrue(self._wait_until(
+                lambda: (state := self.manager._manual_hold_state) is not None
+                and state.get("formation_spec") is None
+                and state.get("formation_result") == "aligned",
+                follower=(0.0, -0.5, 0.0)))
+            self.assertEqual(sessions["follower"].calls, [False, True])
 
     def test_formation_logs_start_progress_commands_and_completion(self):
         layout = {

@@ -171,7 +171,8 @@ class ManualHoldUiTests(unittest.TestCase):
             self.panel._start_manual_formation(straighten=True)
 
         self.assertTrue(self.panel._manual_hold_check.isChecked())
-        start.assert_called_once_with(self.ids, layout=None, straighten=True)
+        start.assert_called_once_with(self.ids, layout=None, straighten=True,
+                                      disable_avoidance=True)
         hold.assert_not_called()
         self.assertIs(self.panel._manual_hold_future, startup)
         startup.set_result("manual")

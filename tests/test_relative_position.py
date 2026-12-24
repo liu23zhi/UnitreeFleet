@@ -65,6 +65,23 @@ class RelativePositionTests(unittest.TestCase):
         self.assertAlmostEqual(command[0], 0.10)
         self.assertEqual(command[1:], (0.0, 0.0))
 
+    def test_formation_velocity_uses_minimum_approach_speed_and_idle_axes(self):
+        command = formation_velocity(
+            (0.0, 0.0, 0.0), (0.08, 0.0, math.radians(2.0)),
+            position_tolerance=0.05, yaw_tolerance=math.radians(3.0),
+            max_speed=0.18, min_speed=0.12,
+        )
+        self.assertAlmostEqual(math.hypot(command[0], command[1]), 0.12)
+        self.assertEqual(command[2], 0.0)
+
+        turn_only = formation_velocity(
+            (0.0, 0.0, 0.0), (0.02, 0.0, math.radians(10.0)),
+            position_tolerance=0.05, yaw_tolerance=math.radians(3.0),
+            max_speed=0.18, min_speed=0.12,
+        )
+        self.assertEqual(turn_only[:2], (0.0, 0.0))
+        self.assertGreater(turn_only[2], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

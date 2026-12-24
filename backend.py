@@ -66,13 +66,14 @@ _FORMATION_MAX_SPEED_MPS = 0.75
 _FORMATION_ALIGN_POSITION_TOLERANCE_M = 0.05
 _FORMATION_ALIGN_YAW_TOLERANCE_RAD = math.radians(3.0)
 _FORMATION_ALIGN_SPEED_MPS = 0.18
+_FORMATION_ALIGN_MIN_SPEED_MPS = 0.12
 _FORMATION_ALIGN_YAW_RATE_RAD_S = 0.25
 _FORMATION_ALIGN_STALL_S = 5.0
 _FORMATION_LOG_INTERVAL_S = 1.0
 # Idle point-cloud refresh for the manual formation hold.  Only small,
 # physically plausible corrections are accepted, and only while every robot is
 # stationary and the LiDAR stream is free for passive preview.
-_AUTO_CORRECTION_IDLE_S = 0.8
+_AUTO_CORRECTION_IDLE_S = 15.0
 _AUTO_CORRECTION_INTERVAL_S = 10.0
 _AUTO_CORRECTION_CAPTURE_S = 2.5
 _AUTO_CORRECTION_MIN_FRAMES = 4
@@ -894,6 +895,47 @@ class RobotManager(QObject):
             return future
         return self._submit(session.refresh() if enabled is None else session.configure(enabled))
 
+    async def _set_formation_avoidance(self, robot_ids, enabled, *, changed_only=False):
+        """Temporarily switch selected Go2 avoidance for a formation episode."""
+        matched = set()
+        for rid in tuple(dict.fromkeys(robot_ids)):
+            robot = self._robots.get(rid)
+            session = getattr(robot, "_avoidance_session", None)
+            if (robot is None or not robot.is_go2 or robot.status != STATUS_CONNECTED
+                    or robot.conn is None
+                    or getattr(robot, "_avoidance_conn", None) is not robot.conn
+                    or session is None):
+                logger.info(
+                    "主界面队形避障切换跳过 robot=%s requested=%s reason=no_readback_session",
+                    rid, enabled)
+                continue
+            state = session.state
+            if not enabled and state.actual is not True:
+                logger.info(
+                    "主界面队形避障切换跳过 robot=%s requested=%s reason=not_verified_on actual=%s status=%s",
+                    rid, enabled, state.actual, state.status)
+                continue
+            if state.actual == enabled:
+                if not changed_only:
+                    matched.add(rid)
+                continue
+            try:
+                state = await session.configure(enabled)
+            except Exception:
+                logger.exception(
+                    "主界面队形避障切换异常 robot=%s requested=%s", rid, enabled)
+                continue
+            logger.info(
+                "主界面队形避障切换 robot=%s requested=%s actual=%s status=%s",
+                rid, enabled, state.actual, state.status)
+            if state.actual == enabled:
+                matched.add(rid)
+            else:
+                logger.warning(
+                    "主界面队形避障切换未生效 robot=%s requested=%s actual=%s status=%s detail=%s",
+                    rid, enabled, state.actual, state.status, state.detail)
+        return matched
+
     def _drop_avoidance_session(self, robot: RobotInfo):
         session = robot._avoidance_session
         if session is not None:
@@ -1369,12 +1411,14 @@ class RobotManager(QObject):
                 formation=formation))
 
     def start_manual_formation(self, robot_ids, *, layout=None, straighten=False,
-                               reference_id=None):
+                               reference_id=None, disable_avoidance=False):
         """Start or redirect the manual hold to a computer-defined formation.
 
         ``layout`` maps every selected robot to ``(forward_m, left_m, yaw_deg)``
         relative to the reference robot.  ``straighten`` keeps current relative
         positions and aligns every follower to the reference heading.
+        ``disable_avoidance`` temporarily turns off verified-on Go2 avoidance
+        for followers during this formation episode and restores it afterwards.
         """
         from formation_layout import normalize_slots
 
@@ -1397,13 +1441,13 @@ class RobotManager(QObject):
                 raise RuntimeError(_t("自动摆正沿用当前基准设备"))
             reference_id = fixed_reference
             if straighten:
-                spec = {"mode": "straighten"}
+                spec = {"mode": "straighten", "disable_avoidance": bool(disable_avoidance)}
             else:
                 slots = normalize_slots(ids, reference_id, layout)
                 spec = {"mode": "layout", "slots": {
                     rid: (slot.forward_m, slot.left_m, slot.yaw_deg)
                     for rid, slot in slots.items()
-                }}
+                }, "disable_avoidance": bool(disable_avoidance)}
             logger.info(
                 "主界面队形请求沿用活动保持 reference=%s spec=%r",
                 reference_id, spec)
@@ -1416,13 +1460,13 @@ class RobotManager(QObject):
         reference_id = reference_id or (
             calibration[0] if calibration[0] in ids else ids[0])
         if straighten:
-            spec = {"mode": "straighten"}
+            spec = {"mode": "straighten", "disable_avoidance": bool(disable_avoidance)}
         else:
             slots = normalize_slots(ids, reference_id, layout)
             spec = {"mode": "layout", "slots": {
                 rid: (slot.forward_m, slot.left_m, slot.yaw_deg)
                 for rid, slot in slots.items()
-            }}
+            }, "disable_avoidance": bool(disable_avoidance)}
         logger.info(
             "主界面队形请求无活动保持，启动新保持 reference=%s spec=%r",
             reference_id, spec)
@@ -1814,6 +1858,7 @@ class RobotManager(QObject):
                 "formation_spec": formation,
                 "formation_revision": 0,
                 "formation_result": None,
+                "formation_avoidance_disabled": set(),
             }
             if calibration is not None:
                 state.update(input=None, moving=False)
@@ -1928,6 +1973,17 @@ class RobotManager(QObject):
             self.relative_position_status.emit(
                 hold_id, _t("相对位置保持已停止：{error}", error=str(exc)))
         finally:
+            disabled_avoidance = set(state.get("formation_avoidance_disabled") or ())
+            if disabled_avoidance:
+                try:
+                    restored = await self._set_formation_avoidance(tuple(disabled_avoidance), True)
+                    logger.info(
+                        "主界面保持结束恢复 Go2 避障 hold=%s restored=%r failed=%r",
+                        hold_id, sorted(restored),
+                        sorted(disabled_avoidance - restored))
+                except Exception:
+                    logger.exception("主界面保持结束恢复 Go2 避障异常 hold=%s", hold_id)
+                state["formation_avoidance_disabled"] = set()
             auto_task = state.get("auto_correction_task")
             if auto_task is not None:
                 if not auto_task.done():
@@ -2196,6 +2252,25 @@ class RobotManager(QObject):
                 for rid in ids
             }
 
+        async def set_formation_avoidance(disabled):
+            active = set(state.get("formation_avoidance_disabled") or ())
+            if disabled:
+                if active:
+                    return
+                changed = await self._set_formation_avoidance(
+                    [rid for rid in ids if rid != leader], False, changed_only=True)
+                state["formation_avoidance_disabled"] = set(changed)
+                logger.info(
+                    "主界面队形临时关闭 Go2 避障 reference=%s disabled=%r",
+                    leader, sorted(changed))
+            elif active:
+                matched = await self._set_formation_avoidance(tuple(active), True)
+                remaining = active - matched
+                state["formation_avoidance_disabled"] = set()
+                logger.info(
+                    "主界面队形恢复 Go2 避障 reference=%s restored=%r failed=%r",
+                    leader, sorted(matched), sorted(remaining))
+
         def formation_state_summary(poses, targets, commands=None):
             summary = {}
             for rid, target in targets.items():
@@ -2288,6 +2363,7 @@ class RobotManager(QObject):
                 active_formation_revision = None
                 active_formation_slots = {}
                 formation_waiting = False
+                await set_formation_avoidance(False)
                 self.relative_position_status.emit(
                     state["hold_id"], _t("手动输入优先，已取消自动摆正。"))
             if formation is not None and not input_active:
@@ -2310,6 +2386,8 @@ class RobotManager(QObject):
                         logger.info("主界面队形等待后台点云核验结束 reference=%s", leader)
                     formation_waiting = False
                     self._stop_manual_hold_group(state)
+                    await set_formation_avoidance(
+                        bool(formation.get("disable_avoidance")))
                     poses_now = map_poses(state["latest_poses"])
                     reference_now = poses_now[leader]
                     if formation.get("mode") == "straighten":
@@ -2402,6 +2480,7 @@ class RobotManager(QObject):
                 if (maximum_distance <= _FORMATION_ALIGN_POSITION_TOLERANCE_M
                         and maximum_yaw <= _FORMATION_ALIGN_YAW_TOLERANCE_RAD):
                     self._stop_manual_hold_group(state)
+                    await set_formation_avoidance(False)
                     offsets = {
                         leader: (poses[leader][0], poses[leader][1], 0.0, poses[leader][2])
                     }
@@ -2445,6 +2524,7 @@ class RobotManager(QObject):
                     progress_age = current_monotonic - formation_progress_at
                     last_best = formation_best if formation_best is not None else metric
                     self._stop_manual_hold_group(state)
+                    await set_formation_avoidance(False)
                     state["formation_spec"] = None
                     state["formation_revision"] = formation_revision + 1
                     state["formation_result"] = "stalled" if stalled else "timeout"
@@ -2467,7 +2547,7 @@ class RobotManager(QObject):
                     formation_commands = {}
                     self.relative_position_status.emit(
                         state["hold_id"],
-                        _t("自动摆正未完成：未检测到有效进展。" if stalled
+                        _t("自动摆正未完成：已持续发送运动指令但设备未产生有效位移，请检查路径障碍或设备避障。" if stalled
                            else "自动摆正超时。保持相对位置仍在运行。"))
                     continue
                 commands = {}
@@ -2477,6 +2557,7 @@ class RobotManager(QObject):
                         position_tolerance=_FORMATION_ALIGN_POSITION_TOLERANCE_M,
                         yaw_tolerance=_FORMATION_ALIGN_YAW_TOLERANCE_RAD,
                         max_speed=_FORMATION_ALIGN_SPEED_MPS,
+                        min_speed=_FORMATION_ALIGN_MIN_SPEED_MPS,
                         max_yaw_rate=_FORMATION_ALIGN_YAW_RATE_RAD_S,
                     )
                 if current_monotonic - last_formation_log_at >= _FORMATION_LOG_INTERVAL_S:
@@ -2517,6 +2598,7 @@ class RobotManager(QObject):
                 active_formation_slots = {}
                 formation_best = None
                 formation_waiting = False
+                await set_formation_avoidance(False)
             if control is None or current_monotonic - control[0] > 0.35:
                 self._stop_manual_hold_group(state)
                 poses = {rid: state["latest_poses"][rid] for rid in ids}

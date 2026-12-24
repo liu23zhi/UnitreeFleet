@@ -89,6 +89,7 @@ def formation_velocity(current_pose: Sequence[float], target_pose: Sequence[floa
                        position_tolerance: float = 0.08,
                        yaw_tolerance: float = math.radians(4.0),
                        max_speed: float = 0.25,
+                       min_speed: float = 0.0,
                        max_yaw_rate: float = 0.35) -> tuple[float, float, float]:
     """Return a bounded Go2 body-frame correction velocity for a ground pose error."""
     current = tuple(float(value) for value in current_pose)
@@ -99,6 +100,7 @@ def formation_velocity(current_pose: Sequence[float], target_pose: Sequence[floa
     if (not math.isfinite(position_tolerance) or position_tolerance < 0
             or not math.isfinite(yaw_tolerance) or yaw_tolerance < 0
             or not math.isfinite(max_speed) or max_speed <= 0
+            or not math.isfinite(min_speed) or min_speed < 0 or min_speed > max_speed
             or not math.isfinite(max_yaw_rate) or max_yaw_rate <= 0):
         raise ValueError("formation velocity limits must be finite and positive")
     dx, dy = target[0] - current[0], target[1] - current[1]
@@ -107,8 +109,11 @@ def formation_velocity(current_pose: Sequence[float], target_pose: Sequence[floa
     if distance <= position_tolerance and abs(yaw_error) <= yaw_tolerance:
         return 0.0, 0.0, 0.0
 
-    speed = min(max_speed, distance * 0.8)
-    if distance > 0:
+    if distance > position_tolerance:
+        # Go2's velocity command can stop making progress at very low speeds
+        # a few centimetres from the target.  Keep a minimum approach speed
+        # while outside tolerance so the loop does not deadlock short of it.
+        speed = min(max_speed, max(distance * 0.8, min_speed))
         world_x = speed * dx / distance
         world_y = speed * dy / distance
     else:
@@ -116,7 +121,8 @@ def formation_velocity(current_pose: Sequence[float], target_pose: Sequence[floa
     cosine, sine = math.cos(current[2]), math.sin(current[2])
     forward = cosine * world_x + sine * world_y
     lateral = -sine * world_x + cosine * world_y
-    yaw_speed = max(-max_yaw_rate, min(max_yaw_rate, 1.2 * yaw_error))
+    yaw_speed = (0.0 if abs(yaw_error) <= yaw_tolerance else
+                 max(-max_yaw_rate, min(max_yaw_rate, 1.2 * yaw_error)))
     return forward, lateral, yaw_speed
 
 

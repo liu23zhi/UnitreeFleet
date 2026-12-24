@@ -2256,6 +2256,8 @@ class ControlPanel(QWidget):
             self, tr("自动摆正"),
             tr("将保持当前相对站位，把所有设备朝向对齐到基准设备。\n"
                "若尚未校准，会先打开点云校准；确认校准后自动继续。\n"
+               "调整期间会临时关闭跟随设备的 Go2 避障（完成或中止后恢复），"
+               "请确认设备与目标路线周围没有障碍。\n"
                "机器人会以低速自动移动，确定继续吗？"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -2268,12 +2270,13 @@ class ControlPanel(QWidget):
         else:
             self._queue_formation_after_calibration("straighten")
 
-    def _start_manual_formation(self, *, layout=None, straighten=False):
+    def _start_manual_formation(self, *, layout=None, straighten=False,
+                                disable_avoidance=True):
         logger.info(
-            "主界面开始队形请求 mode=%s layout=%r devices=%s reference=%s "
+            "主界面开始队形请求 mode=%s layout=%r disable_avoidance=%s devices=%s reference=%s "
             "calibrated=%s hold_checked=%s hold_future_pending=%s",
-            "straighten" if straighten else "layout", layout, self._robot_ids,
-            self._formation_reference(),
+            "straighten" if straighten else "layout", layout, disable_avoidance,
+            self._robot_ids, self._formation_reference(),
             self._mgr.can_hold_manual_relative_position(self._robot_ids),
             self._manual_hold_check.isChecked(), self._hold_is_starting())
         if self._hold_is_starting():
@@ -2292,7 +2295,8 @@ class ControlPanel(QWidget):
                 self._manual_hold_check.setChecked(True)
         try:
             self._manual_hold_future = self._mgr.start_manual_formation(
-                self._robot_ids, layout=layout, straighten=straighten)
+                self._robot_ids, layout=layout, straighten=straighten,
+                disable_avoidance=disable_avoidance)
         except Exception as exc:
             logger.exception(
                 "主界面队形请求提交失败 mode=%s devices=%s",
