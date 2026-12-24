@@ -6,6 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication, QDialog
 
 from formation_dialog import FormationLayoutDialog
+from formation_layout import PRESET_GRID
 
 
 class FormationDialogTests(unittest.TestCase):
@@ -33,6 +34,31 @@ class FormationDialogTests(unittest.TestCase):
         self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
         self.assertEqual(dialog.mode, "layout")
         self.assertEqual(dialog.layout["follower"].left_m, -1.0)
+
+    def test_preview_labels_avoid_overlap_and_columns_only_show_for_grid(self):
+        dialog = FormationLayoutDialog(
+            ["reference", "follower"],
+            {"reference": "机构的", "follower": "宇凡的"},
+            "reference",
+        )
+        dialog._preview.resize(480, 260)
+        labels = dialog._preview._label_rects([
+            (200.0, 120.0, "机构的（基准）"),
+            (270.0, 120.0, "宇凡的"),
+        ])
+        self.assertEqual(len(labels), 2)
+        self.assertTrue(all(label is not None for label in labels))
+        self.assertFalse(labels[0].intersects(labels[1]))
+        for label in labels:
+            self.assertGreaterEqual(label.left(), 2)
+            self.assertGreaterEqual(label.top(), 2)
+            self.assertLessEqual(label.right(), dialog._preview.width() - 2)
+            self.assertLessEqual(label.bottom(), dialog._preview.height() - 2)
+
+        self.assertTrue(dialog._columns_spin.isHidden())
+        dialog._preset_combo.setCurrentIndex(
+            dialog._preset_combo.findData(PRESET_GRID))
+        self.assertFalse(dialog._columns_spin.isHidden())
 
     def test_straighten_button_returns_straighten_mode(self):
         dialog = FormationLayoutDialog(

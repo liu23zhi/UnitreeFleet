@@ -126,6 +126,44 @@ class FormationAlignmentTests(unittest.TestCase):
             state = self.manager._manual_hold_state
             self.assertEqual(state["formation_result"], "aligned")
 
+    def test_layout_can_be_applied_while_manual_hold_is_already_running(self):
+        layout = {
+            "reference": (0.0, 0.0, 0.0),
+            "follower": (0.0, 0.5, 0.0),
+        }
+        with patch.multiple(
+                "backend",
+                _AUTO_CORRECTION_IDLE_S=1000.0,
+                _AUTO_CORRECTION_INTERVAL_S=1000.0):
+            startup = self.manager.start_manual_relative_position_hold(
+                self.ids, "reference")
+            self._wait_for_subscriptions()
+            self._publish_pose("reference")
+            self._publish_pose("follower")
+            self.assertEqual(startup.result(timeout=2), "manual")
+
+            apply = self.manager.start_manual_formation(
+                self.ids, layout=layout)
+            self.assertEqual(apply.result(timeout=1), "manual")
+            deadline = time.monotonic() + 2
+            move = None
+            while time.monotonic() < deadline:
+                self._publish_pose("reference")
+                self._publish_pose("follower")
+                moves = [entry for entry in self._moves("follower")
+                         if entry.get("y", 0.0) < -0.05]
+                if moves:
+                    move = moves[-1]
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(move)
+            self.assertLess(move["y"], -0.05)
+            self.assertTrue(self._wait_until(
+                lambda: (state := self.manager._manual_hold_state) is not None
+                and state.get("formation_spec") is None
+                and state.get("formation_result") == "aligned",
+                follower=(0.0, -0.5, 0.0)))
+
     def test_straighten_applied_to_active_hold_rotates_follower(self):
         with patch.multiple(
                 "backend",

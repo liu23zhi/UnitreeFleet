@@ -46,6 +46,55 @@ class FormationPreview(QWidget):
         self._reference_id = reference_id
         self.update()
 
+    def _label_rects(self, points):
+        """Place slot labels around close targets without letting them overlap."""
+        metrics = self.fontMetrics()
+        height = metrics.height() + 4
+        margin = 2.0
+        marker_rects = [
+            QRectF(x - 10.0, y - 10.0, 20.0, 20.0)
+            for x, y, name in points if name
+        ]
+        placed = []
+        result = []
+        for x, y, name in points:
+            if not name:
+                result.append(None)
+                continue
+            width = metrics.horizontalAdvance(name) + 10
+            raw = (
+                QRectF(x - width / 2.0, y - 12 - height, width, height),
+                QRectF(x - width / 2.0, y + 13, width, height),
+                QRectF(x + 10, y - height / 2.0, width, height),
+                QRectF(x - 10 - width, y - height / 2.0, width, height),
+                QRectF(x + 10, y - 2 - height, width, height),
+                QRectF(x + 10, y + 4, width, height),
+                QRectF(x - 10 - width, y - 2 - height, width, height),
+                QRectF(x - 10 - width, y + 4, width, height),
+            )
+            candidates = []
+            for rect in raw:
+                left = min(max(rect.x(), margin),
+                           max(margin, self.width() - margin - rect.width()))
+                top = min(max(rect.y(), margin),
+                          max(margin, self.height() - margin - rect.height()))
+                candidates.append(QRectF(left, top, rect.width(), rect.height()))
+            chosen = next(
+                (rect for rect in candidates
+                 if not any(rect.intersects(other) for other in placed)
+                 and not any(rect.intersects(other) for other in marker_rects)),
+                None,
+            )
+            if chosen is None:
+                chosen = next(
+                    (rect for rect in candidates
+                     if not any(rect.intersects(other) for other in placed)),
+                    candidates[0],
+                )
+            placed.append(chosen)
+            result.append(chosen)
+        return result
+
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -87,6 +136,7 @@ class FormationPreview(QWidget):
         painter.drawText(point(extent, 0.0) + QPointF(4, 4), tr("前"))
         painter.drawText(point(0.0, extent) + QPointF(4, 4), tr("左"))
 
+        markers = []
         for rid, slot in self._slots.items():
             point_xy = point(slot.forward_m, slot.left_m)
             reference = rid == self._reference_id
@@ -108,12 +158,17 @@ class FormationPreview(QWidget):
             name = self._names.get(rid, rid)
             if reference:
                 name = tr("{name}（基准）", name=name)
+            markers.append((point_xy.x(), point_xy.y(), name, color))
+        label_rects = self._label_rects(
+            [(x, y, name) for x, y, name, _color in markers])
+        for (x, y, name, color), rect in zip(markers, label_rects):
+            if rect is None:
+                continue
+            painter.setPen(QPen(color, 1))
+            painter.setBrush(QColor(17, 17, 27, 220))
+            painter.drawRoundedRect(rect, 3.0, 3.0)
             painter.setPen(QColor("#cdd6f4"))
-            painter.drawText(
-                QRectF(point_xy.x() - 65, point_xy.y() - 30, 130, 20),
-                Qt.AlignmentFlag.AlignCenter,
-                name,
-            )
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, name)
         painter.end()
 
 
@@ -228,7 +283,9 @@ class FormationLayoutDialog(QDialog):
         self._apply_preset()
 
     def _sync_preset_controls(self, *_args):
-        self._columns_spin.setEnabled(self._preset_combo.currentData() == PRESET_GRID)
+        is_grid = self._preset_combo.currentData() == PRESET_GRID
+        self._columns_spin.setEnabled(is_grid)
+        self._columns_spin.setVisible(is_grid)
 
     def _apply_preset(self):
         slots = preset_slots(
