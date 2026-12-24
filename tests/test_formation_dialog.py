@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication, QDialog
 
 from formation_dialog import FormationLayoutDialog
-from formation_layout import PRESET_GRID
+from formation_layout import PRESET_GRID, FormationSlot
 
 
 class FormationDialogTests(unittest.TestCase):
@@ -59,6 +59,21 @@ class FormationDialogTests(unittest.TestCase):
         dialog._preset_combo.setCurrentIndex(
             dialog._preset_combo.findData(PRESET_GRID))
         self.assertFalse(dialog._columns_spin.isHidden())
+
+    def test_current_slots_keep_follower_on_its_current_side(self):
+        dialog = FormationLayoutDialog(
+            ["reference", "follower"],
+            {"reference": "Reference", "follower": "Follower"},
+            "reference",
+            current_slots={
+                "reference": FormationSlot(0.0, 0.0, 0.0),
+                "follower": FormationSlot(0.0, 0.7, 0.0),
+            },
+        )
+        dialog._spacing_spin.setValue(0.8)
+        dialog._apply_preset()
+        self.assertAlmostEqual(dialog._left_boxes["follower"].value(), 0.8)
+        self.assertAlmostEqual(dialog._forward_boxes["follower"].value(), 0.0)
 
     def test_straighten_button_returns_straighten_mode(self):
         dialog = FormationLayoutDialog(

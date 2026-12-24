@@ -175,12 +175,14 @@ class FormationPreview(QWidget):
 class FormationLayoutDialog(QDialog):
     """Set target slots relative to the reference robot and start alignment."""
 
-    def __init__(self, robot_ids, robot_names, reference_id, parent=None):
+    def __init__(self, robot_ids, robot_names, reference_id, parent=None, *,
+                 current_slots=None):
         super().__init__(parent)
         self.setWindowTitle(tr("队形排布与自动摆正"))
         self._ids = list(robot_ids)
         self._names = dict(robot_names)
         self._reference_id = reference_id
+        self._starting_slots = current_slots
         self.mode = None
         self.layout = None
         self._updating = False
@@ -258,6 +260,7 @@ class FormationLayoutDialog(QDialog):
 
         note = QLabel(tr(
             "正数表示基准前方/左方；参考设备固定在原点。"
+            "横排/纵列会沿用各设备当前所在侧，按距离由近到远排列，避免默认换边。"
             "机器人会以低速自动移动，请确认目标位置和移动路径不会碰到其他设备或障碍；"
             "可用“停止移动”或取消勾选保持来中断。"
         ))
@@ -290,7 +293,8 @@ class FormationLayoutDialog(QDialog):
     def _apply_preset(self):
         slots = preset_slots(
             self._ids, self._reference_id, self._preset_combo.currentData(),
-            self._spacing_spin.value(), columns=self._columns_spin.value())
+            self._spacing_spin.value(), columns=self._columns_spin.value(),
+            current_slots=self._starting_slots)
         self._set_slots(slots)
 
     def _set_slots(self, slots):

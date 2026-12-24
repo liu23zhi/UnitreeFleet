@@ -2199,8 +2199,10 @@ class ControlPanel(QWidget):
             self._queue_formation_after_calibration("layout")
             return
         reference_id = self._formation_reference()
+        current_slots = self._mgr.manual_relative_slots(self._robot_ids)
         dialog = FormationLayoutDialog(
-            self._robot_ids, self._formation_names(), reference_id, self)
+            self._robot_ids, self._formation_names(), reference_id, self,
+            current_slots=current_slots)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         if dialog.mode == "straighten":

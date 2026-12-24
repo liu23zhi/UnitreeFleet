@@ -1,11 +1,12 @@
 import os
 import unittest
 from concurrent.futures import Future
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication, QMessageBox
+from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
 
 with patch("logging.handlers.RotatingFileHandler",
            return_value=__import__("logging").NullHandler()):
@@ -104,6 +105,21 @@ class ManualHoldUiTests(unittest.TestCase):
         self.assertLessEqual(
             movement._btn_back.geometry().bottom(), movement.height(),
         )
+
+    def test_formation_dialog_receives_current_manual_hold_slots(self):
+        self.manager.set_ground_alignment("reference", self.transforms, self.frames)
+        current = {"reference": object(), "follower": object()}
+        fake_dialog = SimpleNamespace(
+            exec=lambda: QDialog.DialogCode.Rejected)
+
+        with patch.object(self.manager, "manual_relative_slots",
+                          return_value=current) as slots, \
+                patch("main_window.FormationLayoutDialog",
+                      return_value=fake_dialog) as dialog:
+            self.panel._open_formation_layout_dialog()
+
+        slots.assert_called_once_with(self.ids)
+        self.assertIs(dialog.call_args.kwargs["current_slots"], current)
 
     def test_formation_buttons_are_available_before_calibration(self):
         self.assertFalse(self.panel._manual_hold_check.isEnabled())

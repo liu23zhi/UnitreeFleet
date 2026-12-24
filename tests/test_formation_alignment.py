@@ -141,6 +141,10 @@ class FormationAlignmentTests(unittest.TestCase):
             self._publish_pose("reference")
             self._publish_pose("follower")
             self.assertEqual(startup.result(timeout=2), "manual")
+            current_slots = self.manager.manual_relative_slots(self.ids)
+            self.assertIsNotNone(current_slots)
+            self.assertAlmostEqual(current_slots["reference"].left_m, 0.0)
+            self.assertAlmostEqual(current_slots["follower"].left_m, 1.0, places=3)
 
             apply = self.manager.start_manual_formation(
                 self.ids, layout=layout)

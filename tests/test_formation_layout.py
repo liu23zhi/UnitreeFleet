@@ -34,6 +34,35 @@ class FormationLayoutTests(unittest.TestCase):
         self.assertEqual(slots["D"], FormationSlot(0.0, -1.0, 0.0))
         self.assertEqual(slots["E"], FormationSlot(-1.0, 0.0, 0.0))
 
+    def test_row_preset_preserves_current_left_right_sides_and_near_order(self):
+        current = {
+            "reference": FormationSlot(0.0, 0.0, 0.0),
+            "left_far": FormationSlot(0.0, 1.5, 0.0),
+            "right": FormationSlot(0.0, -0.4, 0.0),
+            "left_near": FormationSlot(0.0, 0.3, 0.0),
+        }
+        slots = preset_slots(
+            ["reference", "left_far", "right", "left_near"], "reference",
+            PRESET_ROW, 0.8, current_slots=current)
+        self.assertEqual(slots["reference"], FormationSlot(0.0, 0.0, 0.0))
+        self.assertEqual(slots["left_near"], FormationSlot(0.0, 0.8, 0.0))
+        self.assertEqual(slots["left_far"], FormationSlot(0.0, 1.6, 0.0))
+        self.assertEqual(slots["right"], FormationSlot(0.0, -0.8, 0.0))
+
+    def test_column_preset_preserves_current_front_back_sides(self):
+        current = {
+            "reference": FormationSlot(0.0, 0.0, 0.0),
+            "ahead_far": FormationSlot(1.4, 0.0, 0.0),
+            "behind": FormationSlot(-0.5, 0.0, 0.0),
+            "ahead_near": FormationSlot(0.2, 0.0, 0.0),
+        }
+        slots = preset_slots(
+            ["reference", "ahead_far", "behind", "ahead_near"], "reference",
+            PRESET_COLUMN, 0.8, current_slots=current)
+        self.assertEqual(slots["ahead_near"], FormationSlot(0.8, 0.0, 0.0))
+        self.assertEqual(slots["ahead_far"], FormationSlot(1.6, 0.0, 0.0))
+        self.assertEqual(slots["behind"], FormationSlot(-0.8, 0.0, 0.0))
+
     def test_normalize_slots_accepts_sequences_and_forces_reference_origin(self):
         slots = normalize_slots(
             ["reference", "follower"],

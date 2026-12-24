@@ -45,13 +45,43 @@ def _spacing(value) -> float:
     return spacing
 
 
-def preset_slots(robot_ids, reference_id, preset, spacing_m, columns=None
-                 ) -> dict[str, FormationSlot]:
+def preset_slots(robot_ids, reference_id, preset, spacing_m, columns=None,
+                 current_slots=None) -> dict[str, FormationSlot]:
     ids = _device_ids(robot_ids)
     ref_index = _check_reference(ids, reference_id)
     spacing = _spacing(spacing_m)
     if preset not in (PRESET_ROW, PRESET_COLUMN, PRESET_GRID):
         raise ValueError("unknown formation preset")
+
+    current = None
+    if current_slots is not None and preset in (PRESET_ROW, PRESET_COLUMN):
+        try:
+            current = normalize_slots(ids, reference_id, current_slots)
+        except ValueError:
+            current = None
+    if current is not None:
+        # Preserve the side each follower is already on, nearest-first.  A
+        # preset should tidy a row or column, not send neighbours across the
+        # reference body (and each other) just to follow list order.
+        axis = "left_m" if preset == PRESET_ROW else "forward_m"
+        groups = {1: [], -1: []}
+        for index, rid in enumerate(ids):
+            if rid == reference_id:
+                continue
+            value = float(getattr(current[rid], axis))
+            sign = -1 if value < 0 else 1
+            groups[sign].append((abs(value), index, rid))
+        result = {reference_id: FormationSlot(0.0, 0.0, 0.0)}
+        for sign, group in groups.items():
+            group.sort(key=lambda item: (item[0], item[1]))
+            for rank, (_distance, _index, rid) in enumerate(group, start=1):
+                offset = sign * rank * spacing
+                result[rid] = FormationSlot(
+                    offset if preset == PRESET_COLUMN else 0.0,
+                    offset if preset == PRESET_ROW else 0.0,
+                    0.0,
+                )
+        return result
 
     if preset == PRESET_GRID:
         if columns is None:

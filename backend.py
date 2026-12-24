@@ -976,6 +976,46 @@ class RobotManager(QObject):
     def can_hold_manual_relative_position(self, robot_ids):
         return self._manual_hold_calibration(tuple(dict.fromkeys(robot_ids))) is not None
 
+    def manual_relative_slots(self, robot_ids, reference_id=None):
+        """Current slots in the active manual hold's reference body frame."""
+        from formation_layout import FormationSlot
+        from relative_position import estimate_ground_pose
+
+        ids = tuple(dict.fromkeys(robot_ids))
+        state = self._manual_hold_state
+        if state is None or tuple(state["robot_ids"]) != ids:
+            return None
+        leader = state["reference_id"]
+        if reference_id not in (None, leader):
+            return None
+        calibration = state["calibration"]
+        if calibration is None or self._manual_hold_calibration(ids) is not calibration:
+            return None
+        poses = {}
+        for rid in ids:
+            odometry = state["latest_poses"].get(rid)
+            if odometry is None:
+                return None
+            try:
+                poses[rid] = estimate_ground_pose(
+                    calibration[1][rid], (0, 0, 0), odometry)
+            except (KeyError, TypeError, ValueError, IndexError):
+                return None
+        reference = poses[leader]
+        cosine, sine = math.cos(reference[2]), math.sin(reference[2])
+        slots = {}
+        for rid in ids:
+            current = poses[rid]
+            dx = current[0] - reference[0]
+            dy = current[1] - reference[1]
+            slots[rid] = FormationSlot(
+                cosine * dx + sine * dy,
+                -sine * dx + cosine * dy,
+                math.degrees(math.remainder(current[2] - reference[2], math.tau)),
+            )
+        slots[leader] = FormationSlot(0.0, 0.0, 0.0)
+        return slots
+
     def add_robot(self, name: str, robot_type: str,
                   ip: Optional[str] = None,
                   sn: Optional[str] = None,
@@ -2216,6 +2256,14 @@ class RobotManager(QObject):
                         )
                     formation_deadline = now + min(
                         120.0, 15.0 + maximum_distance / 0.10 + maximum_yaw / 0.15)
+                    slots_summary = {
+                        rid: tuple(round(float(value), 3) for value in slot)
+                        for rid, slot in active_formation_slots.items()
+                    }
+                    logger.info(
+                        "主界面队形自动调整开始 reference=%s mode=%s slots=%s max_distance_m=%.2f max_yaw_deg=%.1f",
+                        leader, formation.get("mode"), slots_summary,
+                        maximum_distance, math.degrees(maximum_yaw))
                     self.relative_position_status.emit(
                         state["hold_id"], _t("正在按队形自动调整，机器人会低速移动。"))
                     idle_since = None
@@ -2270,6 +2318,7 @@ class RobotManager(QObject):
                     idle_since = None
                     idle_poses = None
                     last_auto_at = time.monotonic()
+                    logger.info("主界面队形自动调整完成 reference=%s", leader)
                     self.relative_position_status.emit(
                         state["hold_id"], _t("自动摆正完成，已建立新的队形。"))
                     continue
@@ -2288,6 +2337,10 @@ class RobotManager(QObject):
                     active_formation_slots = {}
                     formation_best = None
                     last_auto_at = time.monotonic()
+                    logger.info(
+                        "主界面队形自动调整中止 reference=%s reason=%s max_distance_m=%.2f max_yaw_deg=%.1f",
+                        leader, "stalled" if stalled else "timeout", maximum_distance,
+                        math.degrees(maximum_yaw))
                     self.relative_position_status.emit(
                         state["hold_id"],
                         _t("自动摆正未完成：未检测到有效进展。" if stalled
