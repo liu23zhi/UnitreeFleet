@@ -688,7 +688,9 @@ def refine_planar_candidate(source_points, target_points, initial_pose,
         allow_weak_axis=True, on_reject=reasons.append)
     if alignment is not None:
         return alignment
-    if reasons == ["underconstrained_pose"]:
+    if (reasons == ["underconstrained_pose"]
+            or (reciprocal_verified
+                and reasons == ["weak_axis_lacks_coarse_support"])):
         seed = np.asarray(initial_pose, dtype=np.float64).reshape(-1)
         if seed.size == 4 and np.isfinite(seed).all():
             pose = (float(seed[0]), float(seed[1]), float(seed[2]),

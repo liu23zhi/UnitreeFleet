@@ -114,6 +114,28 @@ class LidarMappingTests(unittest.TestCase):
         np.testing.assert_allclose(estimate[:3], pose[:3], atol=0.025)
         self.assertAlmostEqual(estimate[3], pose[3], delta=math.radians(0.5))
 
+    def test_reciprocal_candidate_preserves_seed_when_weak_axis_support_is_rejected(self):
+        from lidar_mapping import refine_planar_candidate
+
+        seed = (0.5, 0.193, 0.15, -2.168)
+
+        def reject(*_args, **kwargs):
+            on_reject = kwargs.get("on_reject")
+            if on_reject is not None:
+                on_reject("weak_axis_lacks_coarse_support")
+            return None
+
+        with patch("lidar_mapping._refine_planar_alignment", side_effect=reject):
+            result = refine_planar_candidate(
+                np.zeros((0, 3)), np.zeros((0, 3)), seed, reciprocal_verified=True)
+            unverified = refine_planar_candidate(
+                np.zeros((0, 3)), np.zeros((0, 3)), seed)
+        self.assertIsNotNone(result)
+        self.assertFalse(result.constrained)
+        self.assertFalse(result.preserved_seed)
+        self.assertEqual(result.pose, seed)
+        self.assertIsNone(unverified)
+
     def test_fine_registration_rejects_floor_without_xy_constraints(self):
         from lidar_mapping import refine_planar_alignment, refine_planar_candidate
 
