@@ -2435,8 +2435,12 @@ class RobotManager(QObject):
                             maximum_yaw,
                             abs(math.remainder(target[2] - poses_now[rid][2], math.tau)),
                         )
+                    # Actual Go2 velocity can be far below the command value
+                    # when most of the correction is lateral.  Keep a generous
+                    # deadline for steady progress; the independent
+                    # no-progress check still stops a truly blocked robot.
                     formation_deadline = now + min(
-                        120.0, 15.0 + maximum_distance / 0.10 + maximum_yaw / 0.15)
+                        120.0, 20.0 + maximum_distance / 0.015 + maximum_yaw / 0.05)
                     slots_summary = {
                         rid: tuple(round(float(value), 3) for value in slot)
                         for rid, slot in active_formation_slots.items()
