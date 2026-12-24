@@ -121,6 +121,20 @@ class RecentLivePointCloudTests(unittest.TestCase):
         )
         self.assertLess(abs(math.remainder(heading, math.tau)), math.radians(30))
 
+    def test_robot_body_support_selects_the_true_aligned_candidate(self):
+        names, clouds, centers, devices = load_capture("live-20261225-051124")
+        preview = estimate_planar_preview(
+            clouds[1], clouds[0], robot_centers=(centers[1], centers[0]))
+
+        self.assertFalse(preview.provisional)
+        self.assertEqual(len(preview.poses), 1)
+        self.assertTrue(preview.reciprocal)
+        offset = transform_points([centers[1]], preview.poses[0])[0] - centers[0]
+        self.assertGreater(math.hypot(*offset[:2]), 0.8)
+        refined = refine_planar_candidate(
+            clouds[1], clouds[0], preview.poses[0], reciprocal_verified=True)
+        self.assertIsNotNone(refined)
+
     def test_close_parallel_capture_finds_side_by_side_pose(self):
         names, (source, target), (source_center, target_center), devices = load_capture(
             "live-20261224-222612")

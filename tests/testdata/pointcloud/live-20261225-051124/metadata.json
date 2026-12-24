@@ -1,0 +1,94 @@
+{
+  "stage": "live-read",
+  "created_at": "2026-12-25T05:11:24.387634+08:00",
+  "clouds": {
+    "机构的": {
+      "file": "01-cloud.pcd",
+      "points": 34599,
+      "frame": "odom"
+    },
+    "宇凡的": {
+      "file": "02-cloud.pcd",
+      "points": 53342,
+      "frame": "odom"
+    }
+  },
+  "metadata": {
+    "source": "direct_local_webrtc_lidar",
+    "capture_seconds": 4.0,
+    "devices": {
+      "机构的": {
+        "name": "机构的",
+        "ip": "192.168.110.7",
+        "sn": "B42D1000QAM8G80U",
+        "frames": 30,
+        "source_points": 1004458,
+        "empty_frames": 0,
+        "unsupported_frames": 0,
+        "pose": [
+          -0.689519,
+          -0.245511,
+          0.30553,
+          1.60551328763704
+        ],
+        "center": [
+          -0.6794721941492743,
+          -0.534786585198955,
+          0.30553
+        ],
+        "frame": "odom",
+        "first_frame": {
+          "frame": "odom",
+          "stamp": 1798147000.0,
+          "resolution_m": 0.05,
+          "points": 33510
+        },
+        "last_frame": {
+          "frame": "odom",
+          "stamp": 1798147000.0,
+          "resolution_m": 0.05,
+          "points": 33686
+        },
+        "errors": [],
+        "unique_points": 34599,
+        "robot_type": "go2"
+      },
+      "宇凡的": {
+        "name": "宇凡的",
+        "ip": "192.168.110.238",
+        "sn": "B42D1000Q1LD25G0",
+        "frames": 30,
+        "source_points": 1583186,
+        "empty_frames": 0,
+        "unsupported_frames": 0,
+        "pose": [
+          0.4542,
+          -0.367881,
+          0.306551,
+          0.5139544235585398
+        ],
+        "center": [
+          0.20214484747218875,
+          -0.5101817469558112,
+          0.306551
+        ],
+        "frame": "odom",
+        "first_frame": {
+          "frame": "odom",
+          "stamp": 1798147000.0,
+          "resolution_m": 0.05,
+          "points": 52672
+        },
+        "last_frame": {
+          "frame": "odom",
+          "stamp": 1798147000.0,
+          "resolution_m": 0.05,
+          "points": 52780
+        },
+        "errors": [],
+        "unique_points": 53342,
+        "robot_type": "go2"
+      }
+    }
+  }
+}

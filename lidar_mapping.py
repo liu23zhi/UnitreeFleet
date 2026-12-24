@@ -1071,6 +1071,53 @@ def _prefer_supported_raised_alignment(source, target, centers, candidates, atte
     return [candidates[i] for i in kept]
 
 
+def _observed_other_robot_support(source, target, centers, pose):
+    """Count raised returns where the *other* robot body should be in each cloud.
+
+    A candidate transform also places the other Go2's known odom center into
+    the current cloud.  Correct alignments put that center on a dense elevated
+    robot body in both directions; floor-only aliases do not.  Use the weaker
+    direction so one occluded view cannot certify a candidate.
+    """
+    source_center, target_center = map(np.asarray, centers)
+    source_floor = float(np.quantile(voxel_downsample(source, 0.10)[:, 2], 0.10))
+    target_floor = float(np.quantile(voxel_downsample(target, 0.10)[:, 2], 0.10))
+
+    def count(cloud, predicted_center, self_center, floor):
+        horizontal = np.hypot(cloud[:, 0] - predicted_center[0],
+                              cloud[:, 1] - predicted_center[1])
+        away_from_self = np.hypot(cloud[:, 0] - self_center[0],
+                                   cloud[:, 1] - self_center[1]) > 0.45
+        height = cloud[:, 2] - floor
+        return int(np.count_nonzero(
+            (horizontal < 0.32) & away_from_self
+            & (height >= 0.06) & (height <= 0.85)))
+
+    moved_source = _transform_points(source_center[None, :], pose)[0]
+    forward = count(target, moved_source, target_center, target_floor)
+    inverse = _inverse_planar_pose(pose)
+    moved_target = _transform_points(target_center[None, :], inverse)[0]
+    reverse = count(source, moved_target, source_center, source_floor)
+    return min(forward, reverse)
+
+
+def _prefer_observed_other_robot(source, target, centers, candidates, attempt):
+    if len(candidates) < 2:
+        return candidates
+    supports = [_observed_other_robot_support(source, target, centers, pose)
+                for pose in candidates]
+    order = sorted(range(len(candidates)), key=lambda index: supports[index], reverse=True)
+    best, second = order[:2]
+    if (supports[best] >= 30
+            and supports[second] < max(20.0, supports[best] * 0.45)):
+        logger.info(
+            "点云机器人机身复核 attempt=%s kept=%d supports=%s",
+            attempt, best, supports)
+        return [candidates[best]]
+    logger.debug("点云机器人机身复核 attempt=%s support=%s retained=all", attempt, supports)
+    return candidates
+
+
 def _registration_distance_likelihood(cv2, source_xy, target_xy):
     """Score occupied cells by their distance to the nearest return in both views."""
     cell_size = 0.08
@@ -2147,6 +2194,9 @@ def _estimate_planar_candidates_raw(full_source, full_target, *, robot_centers=N
     candidates = candidates[:4]
     if robot_centers is not None and len(candidates) > 1:
         candidates = _prefer_supported_raised_alignment(
+            full_source, full_target, robot_centers, candidates, attempt)
+    if robot_centers is not None and len(candidates) > 1:
+        candidates = _prefer_observed_other_robot(
             full_source, full_target, robot_centers, candidates, attempt)
     logger.info(
         "点云位置估算 attempt=%s outcome=%s candidates=%d source_points=%d target_points=%d "
