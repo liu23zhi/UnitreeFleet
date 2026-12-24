@@ -1797,6 +1797,7 @@ class ControlPanel(QWidget):
         self._precision_robot_id: Optional[str] = None
         self._precision_stopping = False
         self._mapping_dialog: Optional[MappingDialog] = None
+        self._pending_formation: Optional[str] = None
         self._manual_hold_future: Optional[Future] = None
         self._input_context = None
 
@@ -1884,6 +1885,9 @@ class ControlPanel(QWidget):
             alignment_signal = getattr(self._mapping_dialog, "alignment_confirmed", None)
             if alignment_signal is not None:
                 alignment_signal.connect(self._on_ground_alignment_confirmed)
+            finished_signal = getattr(self._mapping_dialog, "finished", None)
+            if finished_signal is not None:
+                finished_signal.connect(self._on_mapping_dialog_finished)
         else:
             self._mapping_dialog.select_robots(selected_ids)
         self._mapping_dialog.show()
@@ -1897,7 +1901,18 @@ class ControlPanel(QWidget):
         logger.info("[三维建图] 已确认点云配准，参考设备=%s，设备数=%d",
                     name, len(transforms))
         self._log.append(tr("已确认点云校准，可用于主界面多机控制和编排。"))
-        if self._mgr.can_hold_manual_relative_position(self._robot_ids):
+        if not self._mgr.can_hold_manual_relative_position(self._robot_ids):
+            if self._pending_formation is not None:
+                self._manual_hold_status.setText(
+                    tr("本次校准未包含当前选中的所有设备，请重新校准。"))
+            return
+        pending = self._pending_formation
+        self._pending_formation = None
+        if pending == "straighten":
+            self._start_manual_formation(straighten=True)
+        elif pending == "layout":
+            self._open_formation_layout_dialog()
+        else:
             self._manual_hold_check.setChecked(True)
 
     def _make_movement_panel(self, tag: str) -> MovementButtonPanel:
@@ -2090,12 +2105,12 @@ class ControlPanel(QWidget):
         self._manual_hold_check.setEnabled(calibrated)
         self._manual_calibrate_btn.setEnabled(connected)
         self._manual_hold_stop_btn.setEnabled(self._manual_hold_check.isChecked())
-        self._formation_layout_btn.setEnabled(calibrated)
-        self._auto_straighten_btn.setEnabled(calibrated)
+        self._formation_layout_btn.setEnabled(connected)
+        self._auto_straighten_btn.setEnabled(connected)
         if not self._manual_hold_check.isChecked():
             self._manual_hold_status.setText(tr(
                 "已校准" if calibrated else
-                "请先校准当前选中的所有 Go2" if connected else
+                "未校准：点击“队形排布”或“自动摆正”会自动打开点云校准" if connected else
                 "相对位置保持需要所有设备已连接"))
 
     def _toggle_manual_hold(self, enabled):
@@ -2155,12 +2170,23 @@ class ControlPanel(QWidget):
     def _hold_is_starting(self):
         return self._manual_hold_future is not None and not self._manual_hold_future.done()
 
+    def _queue_formation_after_calibration(self, action):
+        self._pending_formation = action
+        self._manual_hold_status.setText(
+            tr("请先完成点云校准；确认后会自动继续。"))
+        self._open_mapping_dialog()
+
+    def _on_mapping_dialog_finished(self, _result):
+        if self._pending_formation is not None:
+            self._pending_formation = None
+            self._manual_hold_status.setText(tr("已取消校准后的自动队形流程。"))
+
     def _open_formation_layout_dialog(self):
         if self._hold_is_starting():
             self._manual_hold_status.setText(tr("保持任务正在启动，请稍后再试"))
             return
         if not self._mgr.can_hold_manual_relative_position(self._robot_ids):
-            self._manual_hold_status.setText(tr("请先校准当前选中的所有 Go2"))
+            self._queue_formation_after_calibration("layout")
             return
         reference_id = self._formation_reference()
         dialog = FormationLayoutDialog(
@@ -2176,18 +2202,20 @@ class ControlPanel(QWidget):
         if self._hold_is_starting():
             self._manual_hold_status.setText(tr("保持任务正在启动，请稍后再试"))
             return
-        if not self._mgr.can_hold_manual_relative_position(self._robot_ids):
-            self._manual_hold_status.setText(tr("请先校准当前选中的所有 Go2"))
-            return
         reply = QMessageBox.question(
             self, tr("自动摆正"),
             tr("将保持当前相对站位，把所有设备朝向对齐到基准设备。\n"
+               "若尚未校准，会先打开点云校准；确认校准后自动继续。\n"
                "机器人会以低速自动移动，确定继续吗？"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        if self._mgr.can_hold_manual_relative_position(self._robot_ids):
             self._start_manual_formation(straighten=True)
+        else:
+            self._queue_formation_after_calibration("straighten")
 
     def _start_manual_formation(self, *, layout=None, straighten=False):
         if self._hold_is_starting():
@@ -2220,6 +2248,7 @@ class ControlPanel(QWidget):
         self._stop_manual_hold_movement(stop_joystick=selection_changed)
         if selection_changed:
             self._manual_hold_check.setChecked(False)
+            self._pending_formation = None
             self._input_context = None
         self._robot_ids = robot_ids
         self._safety_panel.set_selection(robot_ids)

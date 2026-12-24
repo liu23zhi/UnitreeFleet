@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 with patch("logging.handlers.RotatingFileHandler",
            return_value=__import__("logging").NullHandler()):
@@ -86,6 +86,46 @@ class ManualHoldUiTests(unittest.TestCase):
             self.panel._tick_joystick()
             self.assertGreater(send.call_args.args[2], 0)
             self.assertTrue(self.manager.motion_context_current(send.call_args.kwargs["context"]))
+
+    def test_formation_buttons_are_available_before_calibration(self):
+        self.assertFalse(self.panel._manual_hold_check.isEnabled())
+        self.assertTrue(self.panel._formation_layout_btn.isEnabled())
+        self.assertTrue(self.panel._auto_straighten_btn.isEnabled())
+
+    def test_auto_straighten_without_calibration_opens_calibration_then_continues(self):
+        with patch.object(self.panel, "_open_mapping_dialog") as open_map, \
+                patch.object(self.panel, "_start_manual_formation") as start, \
+                patch("main_window.QMessageBox.question",
+                      return_value=QMessageBox.StandardButton.Yes):
+            self.panel._auto_straighten()
+            open_map.assert_called_once()
+            self.assertEqual(self.panel._pending_formation, "straighten")
+            self.assertFalse(self.panel._manual_hold_check.isChecked())
+
+            self.manager.set_ground_alignment(
+                "reference", self.transforms, self.frames)
+            self.panel._on_ground_alignment_confirmed(
+                "reference", None, self.transforms, self.frames)
+            start.assert_called_once_with(straighten=True)
+
+    def test_layout_without_calibration_opens_calibration_then_layout_editor(self):
+        open_layout = self.panel._open_formation_layout_dialog
+        with patch.object(self.panel, "_open_mapping_dialog") as open_map:
+            open_layout()
+            open_map.assert_called_once()
+            self.assertEqual(self.panel._pending_formation, "layout")
+
+            self.manager.set_ground_alignment(
+                "reference", self.transforms, self.frames)
+            with patch.object(self.panel, "_open_formation_layout_dialog") as reopen:
+                self.panel._on_ground_alignment_confirmed(
+                    "reference", None, self.transforms, self.frames)
+                reopen.assert_called_once_with()
+
+    def test_closing_calibration_dialog_clears_pending_formation(self):
+        self.panel._pending_formation = "straighten"
+        self.panel._on_mapping_dialog_finished(0)
+        self.assertIsNone(self.panel._pending_formation)
 
     def test_auto_formation_starts_hold_without_a_second_hold_request(self):
         self.manager.set_ground_alignment("reference", self.transforms, self.frames)
