@@ -25,6 +25,11 @@ _MIN_GO2_CENTER_SEPARATION_M = 0.25
 # Odom centers have no body heading here; use the circumscribed footprint.
 _GO2_BODY_RADIUS_M = 0.5 * math.hypot(0.70, 0.31)
 _GO2_STANDING_HEIGHT_M = 0.40
+# A provisional fit becomes a strict candidate only when both directions return
+# the same single fit and their inverse transforms agree this tightly.
+_RECIPROCAL_PROMOTION_TRANSLATION_M = 0.05
+_RECIPROCAL_PROMOTION_HEIGHT_M = 0.03
+_RECIPROCAL_PROMOTION_YAW_RAD = math.radians(2.0)
 
 
 __all__ = [
@@ -1537,14 +1542,58 @@ def estimate_planar_preview(source_points, target_points, *, robot_centers=None)
     return _estimate_pair(source_points, target_points, robot_centers, review=True)
 
 
+def _reciprocal_provisional_pose(source, target, centers, forward_evidence):
+    """Promote one underconstrained fit only when the reverse solve confirms it.
+
+    A single weak plane fit is not enough to certify a pose. When each direction
+    independently produces exactly one provisional fit and those fits are
+    strict inverses, the second direction is independent evidence that the
+    missing axis was measured by shared structure rather than assumed.
+    """
+    if len(forward_evidence) != 1:
+        return None
+    forward = forward_evidence[0]
+    if not go2_centers_separated(forward, *centers):
+        return None
+    reverse_evidence = []
+    _estimate_planar_candidates_raw(
+        target, source, robot_centers=centers[::-1], review_seeds=reverse_evidence)
+    if len(reverse_evidence) != 1:
+        return None
+    inverse = _inverse_planar_pose(reverse_evidence[0])
+    anchor = np.asarray([centers[0]], dtype=np.float64)
+    forward_center = _transform_points(anchor, forward)[0]
+    reverse_center = _transform_points(anchor, inverse)[0]
+    displacement = float(np.linalg.norm(forward_center - reverse_center))
+    yaw_error = abs(math.remainder(forward[3] - inverse[3], math.tau))
+    if (displacement > _RECIPROCAL_PROMOTION_TRANSLATION_M
+            or abs(forward_center[2] - reverse_center[2]) > _RECIPROCAL_PROMOTION_HEIGHT_M
+            or yaw_error > _RECIPROCAL_PROMOTION_YAW_RAD):
+        logger.debug(
+            "点云互逆粗配准 attempt=%s outcome=rejected return_m=%.3f return_yaw_deg=%.2f",
+            registration_attempt.get(), displacement, math.degrees(yaw_error))
+        return None
+    logger.info(
+        "点云互逆粗配准 attempt=%s outcome=promoted return_m=%.3f return_yaw_deg=%.2f pose=%s",
+        registration_attempt.get(), displacement, math.degrees(yaw_error), forward)
+    return forward
+
+
 def _estimate_pair(source_points, target_points, centers, *, review):
     source, target = _as_points(source_points), _as_points(target_points)
-    evidence = [] if review else None
-    kwargs = {"review_seeds": evidence} if review else {}
-    candidates = _estimate_planar_candidates_raw(source, target, robot_centers=centers, **kwargs)
+    evidence = [] if review or centers is not None else None
+    kwargs = {"review_seeds": evidence} if evidence is not None else {}
+    candidates = _estimate_planar_candidates_raw(
+        source, target, robot_centers=centers, **kwargs)
+    if not candidates and centers is not None and evidence:
+        promoted = _reciprocal_provisional_pose(source, target, centers, evidence)
+        if promoted is not None:
+            candidates = (promoted,)
     if not candidates:
-        return (PlanarPosePreview(tuple(evidence), True, "underconstrained") if evidence
-                else PlanarPosePreview((), reason="insufficient_evidence"))
+        if review:
+            return (PlanarPosePreview(tuple(evidence), True, "underconstrained") if evidence
+                    else PlanarPosePreview((), reason="insufficient_evidence"))
+        return PlanarPosePreview(())
     from lidar_relief import suggest
 
     allowed = None if centers is None else lambda p: go2_centers_separated(p, *centers)

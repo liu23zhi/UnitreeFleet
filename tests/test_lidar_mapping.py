@@ -422,7 +422,7 @@ class LidarMappingTests(unittest.TestCase):
         seeds = ([(pose[0], pose[1], pose[3]) for pose in (quarter_turn, alongside)], 0.6)
         center = (-0.29, 0.0, 0.32)
 
-        def refine(_source, _target, pose, *, models):
+        def refine(_source, _target, pose, *, models, **kwargs):
             return PlanarRegistration(quarter_turn, False) if pose[3] else None
 
         with (patch("lidar_mapping._registration_seeds", return_value=seeds),
