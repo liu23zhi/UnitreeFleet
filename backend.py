@@ -68,6 +68,7 @@ _FORMATION_ALIGN_YAW_TOLERANCE_RAD = math.radians(3.0)
 _FORMATION_ALIGN_SPEED_MPS = 0.18
 _FORMATION_ALIGN_YAW_RATE_RAD_S = 0.25
 _FORMATION_ALIGN_STALL_S = 5.0
+_FORMATION_LOG_INTERVAL_S = 1.0
 # Idle point-cloud refresh for the manual formation hold.  Only small,
 # physically plausible corrections are accepted, and only while every robot is
 # stationary and the LiDAR stream is free for passive preview.
@@ -1386,7 +1387,11 @@ class RobotManager(QObject):
         if calibration is None:
             raise RuntimeError(_t("请先校准当前选中的所有 Go2"))
         state = self._manual_hold_state
-        if state is not None and tuple(state["robot_ids"]) == ids:
+        active_hold = state is not None and tuple(state["robot_ids"]) == ids
+        logger.info(
+            "主界面队形请求 devices=%s reference=%s mode=%s layout=%r active_hold=%s",
+            ids, reference_id, "straighten" if straighten else "layout", layout, active_hold)
+        if active_hold:
             fixed_reference = state["reference_id"]
             if reference_id not in (None, fixed_reference):
                 raise RuntimeError(_t("自动摆正沿用当前基准设备"))
@@ -1399,6 +1404,9 @@ class RobotManager(QObject):
                     rid: (slot.forward_m, slot.left_m, slot.yaw_deg)
                     for rid, slot in slots.items()
                 }}
+            logger.info(
+                "主界面队形请求沿用活动保持 reference=%s spec=%r",
+                reference_id, spec)
             return self._submit(self._apply_manual_formation_async(state, spec))
         if ("manual" in self._relative_position_hold_start_tasks
                 or "manual" in self._relative_position_hold_tasks):
@@ -1415,6 +1423,9 @@ class RobotManager(QObject):
                 rid: (slot.forward_m, slot.left_m, slot.yaw_deg)
                 for rid, slot in slots.items()
             }}
+        logger.info(
+            "主界面队形请求无活动保持，启动新保持 reference=%s spec=%r",
+            reference_id, spec)
         return self.start_manual_relative_position_hold(
             ids, reference_id, formation=spec)
 
@@ -1426,9 +1437,19 @@ class RobotManager(QObject):
         state = self._manual_hold_state
         if state is None or (robot_ids is not None
                              and tuple(state["robot_ids"]) != robot_ids):
+            logger.info(
+                "主界面队形取消忽略 hold=%s requested_devices=%r current_devices=%r",
+                None if state is None else state["hold_id"], robot_ids,
+                None if state is None else state["robot_ids"])
             return
         if state.get("formation_spec") is None:
+            logger.info("主界面队形取消失败 hold=%s reason=no_active_formation",
+                        state["hold_id"])
             return
+        logger.info(
+            "主界面队形取消 hold=%s revision=%r formation=%r",
+            state["hold_id"], state.get("formation_revision"),
+            state.get("formation_spec"))
         state["formation_spec"] = None
         state["formation_revision"] = state.get("formation_revision", 0) + 1
         state["formation_result"] = "cancelled"
@@ -1436,11 +1457,18 @@ class RobotManager(QObject):
 
     async def _apply_manual_formation_async(self, state, spec):
         if self._manual_hold_state is not state:
+            logger.warning(
+                "主界面队形应用失败 reason=hold_changed hold=%s spec=%r",
+                state.get("hold_id"), spec)
             raise RuntimeError(_t("相对位置保持已停止"))
+        revision = state.get("formation_revision", 0) + 1
         state["formation_spec"] = spec
-        state["formation_revision"] = state.get("formation_revision", 0) + 1
+        state["formation_revision"] = revision
         state["formation_result"] = None
         state["input"] = None
+        logger.info(
+            "主界面队形已写入 hold=%s revision=%d mode=%s spec=%r",
+            state["hold_id"], revision, spec.get("mode"), spec)
         self.relative_position_status.emit(
             state["hold_id"], _t("已收到队形排布，准备自动调整。"))
         return state["hold_id"]
@@ -1604,6 +1632,10 @@ class RobotManager(QObject):
                 raise ValueError(_t("缺少设备的地面标记"))
             robots.append(robot)
 
+        logger.info(
+            "主界面相对位置保持准备 hold=%s devices=%s reference=%s formation_mode=%s",
+            hold_id, unique_ids, reference_id,
+            None if formation is None else formation.get("mode"))
         from relative_position import ground_marker_values
         from lidar_mapping import parse_pose_message
         markers = {robot_id: ground_marker_values(ground_markers[robot_id])
@@ -1886,7 +1918,12 @@ class RobotManager(QObject):
             raise
         except Exception as exc:
             end_reason = str(exc)
-            logger.warning("相对位置保持停止 [%s]: %s", hold_id, exc)
+            formation = state.get("formation_spec")
+            logger.warning(
+                "相对位置保持停止 [%s]: %s devices=%s reference=%s formation=%s "
+                "formation_revision=%r formation_result=%r",
+                hold_id, exc, state.get("robot_ids"), state.get("reference_id"),
+                formation, state.get("formation_revision"), state.get("formation_result"))
             self.relative_position_failed.emit(hold_id, str(exc))
             self.relative_position_status.emit(
                 hold_id, _t("相对位置保持已停止：{error}", error=str(exc)))
@@ -2159,6 +2196,22 @@ class RobotManager(QObject):
                 for rid in ids
             }
 
+        def formation_state_summary(poses, targets, commands=None):
+            summary = {}
+            for rid, target in targets.items():
+                current = poses[rid]
+                command = None if commands is None else commands.get(rid)
+                summary[rid] = {
+                    "pose": tuple(round(float(value), 3) for value in current),
+                    "target": tuple(round(float(value), 3) for value in target),
+                    "distance_m": round(math.dist(current[:2], target[:2]), 3),
+                    "yaw_deg": round(math.degrees(math.remainder(
+                        target[2] - current[2], math.tau)), 1),
+                    "command": (None if command is None
+                                else tuple(round(float(value), 3) for value in command)),
+                }
+            return summary
+
         offsets = {rid: (*pose[:2], 0.0, pose[2])
                    for rid, pose in map_poses(state["initial_poses"]).items()}
         radius = max(math.hypot(offsets[rid][0] - offsets[leader][0],
@@ -2178,16 +2231,34 @@ class RobotManager(QObject):
         formation_deadline = 0.0
         formation_progress_at = 0.0
         formation_waiting = False
+        formation_started_at = 0.0
+        last_formation_log_at = 0.0
+        formation_commands = {}
 
         while True:
             await asyncio.sleep(0.08)
             now = loop.time()
-            if (not self.motion_context_current(state["motion_tickets"])
-                    or self._motion.intent(("hold", state["hold_id"])) != state["intent"]
-                    or self._manual_hold_calibration(ids) is not calibration
-                    or any(pub.channel.readyState != "open" for pub in pubs.values())):
+            context_ok = self.motion_context_current(state["motion_tickets"])
+            intent_ok = self._motion.intent(("hold", state["hold_id"])) == state["intent"]
+            calibration_ok = self._manual_hold_calibration(ids) is calibration
+            closed = [rid for rid, pub in pubs.items()
+                      if pub.channel.readyState != "open"]
+            if not (context_ok and intent_ok and calibration_ok) or closed:
+                logger.warning(
+                    "主界面保持控制上下文失效 reference=%s hold=%s context=%s intent=%s "
+                    "calibration=%s closed=%r robots=%r",
+                    leader, state["hold_id"], context_ok, intent_ok, calibration_ok,
+                    closed, {rid: getattr(self._robots.get(rid), "status", None) for rid in ids})
                 raise RuntimeError(_t("相对位置保持设备连接已变化"))
-            if any(now - state["pose_times"][rid] > _PRECISION_TELEMETRY_TIMEOUT for rid in ids):
+            stale = {
+                rid: round(now - state["pose_times"][rid], 3)
+                for rid in ids
+                if now - state["pose_times"][rid] > _PRECISION_TELEMETRY_TIMEOUT
+            }
+            if stale:
+                logger.warning(
+                    "主界面保持位姿反馈超时 reference=%s hold=%s stale_s=%r topics=%r",
+                    leader, state["hold_id"], stale, state["selected_topics"])
                 raise RuntimeError(_t("相对位置保持缺少位姿反馈"))
             if auto_task is not None and auto_task.done():
                 try:
@@ -2199,12 +2270,17 @@ class RobotManager(QObject):
                 auto_task = None
                 state["auto_correction_task"] = None
                 last_auto_at = time.monotonic()
+                logger.info("主界面后台点云自动核验结束 reference=%s", leader)
             control = state["input"]
             current_monotonic = time.monotonic()
             formation = state.get("formation_spec")
             formation_revision = state.get("formation_revision", 0)
             input_active = control is not None and current_monotonic - control[0] <= 0.35
             if formation is not None and input_active:
+                logger.info(
+                    "主界面队形被手动输入取消 reference=%s mode=%s axes=%r",
+                    leader, formation.get("mode"),
+                    None if control is None else control[1:])
                 state["formation_spec"] = None
                 state["formation_revision"] = formation_revision + 1
                 state["formation_result"] = "cancelled"
@@ -2230,6 +2306,8 @@ class RobotManager(QObject):
                                 state["hold_id"],
                                 _t("等待后台点云自动核验完成，再开始队形调整。"))
                         continue
+                    if formation_waiting:
+                        logger.info("主界面队形等待后台点云核验结束 reference=%s", leader)
                     formation_waiting = False
                     self._stop_manual_hold_group(state)
                     poses_now = map_poses(state["latest_poses"])
@@ -2255,14 +2333,19 @@ class RobotManager(QObject):
                             if rid != leader
                         }
                     active_formation_revision = formation_revision
+                    formation_started_at = current_monotonic
+                    last_formation_log_at = 0.0
+                    formation_commands = {}
                     formation_best = None
                     formation_progress_at = current_monotonic
                     maximum_distance = 0.0
                     maximum_yaw = 0.0
+                    initial_targets = {}
                     for rid, slot in active_formation_slots.items():
                         target = formation_target_pose(
                             reference_now, (0.0, 0.0, 0.0, 0.0),
                             (slot[0], slot[1], 0.0, slot[2]))
+                        initial_targets[rid] = target
                         maximum_distance = max(
                             maximum_distance, math.dist(poses_now[rid][:2], target[:2]))
                         maximum_yaw = max(
@@ -2276,15 +2359,22 @@ class RobotManager(QObject):
                         for rid, slot in active_formation_slots.items()
                     }
                     logger.info(
-                        "主界面队形自动调整开始 reference=%s mode=%s slots=%s max_distance_m=%.2f max_yaw_deg=%.1f",
+                        "主界面队形自动调整开始 reference=%s mode=%s slots=%s "
+                        "max_distance_m=%.2f max_yaw_deg=%.1f reference_pose=%s "
+                        "initial=%s",
                         leader, formation.get("mode"), slots_summary,
-                        maximum_distance, math.degrees(maximum_yaw))
+                        maximum_distance, math.degrees(maximum_yaw),
+                        tuple(round(float(value), 3) for value in reference_now),
+                        formation_state_summary(poses_now, initial_targets))
                     self.relative_position_status.emit(
                         state["hold_id"], _t("正在按队形自动调整，机器人会低速移动。"))
                     idle_since = None
                     idle_poses = None
                 recovery = [robot for robot in state["robots"] if robot.needs_recovery]
                 if recovery:
+                    logger.info(
+                        "主界面队形检测到机器人需要恢复站立 reference=%s devices=%r",
+                        leader, [robot.id for robot in recovery])
                     self._stop_manual_hold_group(state)
                     for robot in recovery:
                         self._send_precision_command(pubs[robot.id], SPORT_CMD["RecoveryStand"], {})
@@ -2333,7 +2423,15 @@ class RobotManager(QObject):
                     idle_since = None
                     idle_poses = None
                     last_auto_at = time.monotonic()
-                    logger.info("主界面队形自动调整完成 reference=%s", leader)
+                    logger.info(
+                        "主界面队形自动调整完成 reference=%s elapsed_s=%.1f "
+                        "reference_pose=%s final=%s last_commands=%s",
+                        leader, current_monotonic - formation_started_at,
+                        tuple(round(float(value), 3) for value in reference_pose),
+                        formation_state_summary(poses, targets, formation_commands),
+                        {rid: tuple(round(float(value), 3) for value in command)
+                         for rid, command in formation_commands.items()})
+                    formation_commands = {}
                     self.relative_position_status.emit(
                         state["hold_id"], _t("自动摆正完成，已建立新的队形。"))
                     continue
@@ -2344,6 +2442,8 @@ class RobotManager(QObject):
                 stalled = current_monotonic - formation_progress_at > _FORMATION_ALIGN_STALL_S
                 timed_out = now > formation_deadline
                 if stalled or timed_out:
+                    progress_age = current_monotonic - formation_progress_at
+                    last_best = formation_best if formation_best is not None else metric
                     self._stop_manual_hold_group(state)
                     state["formation_spec"] = None
                     state["formation_revision"] = formation_revision + 1
@@ -2353,23 +2453,48 @@ class RobotManager(QObject):
                     formation_best = None
                     last_auto_at = time.monotonic()
                     logger.info(
-                        "主界面队形自动调整中止 reference=%s reason=%s max_distance_m=%.2f max_yaw_deg=%.1f",
-                        leader, "stalled" if stalled else "timeout", maximum_distance,
-                        math.degrees(maximum_yaw))
+                        "主界面队形自动调整中止 reference=%s reason=%s elapsed_s=%.1f "
+                        "max_distance_m=%.3f max_yaw_deg=%.1f best=%.3f progress_age_s=%.2f "
+                        "deadline_in_s=%.1f reference_pose=%s followers=%s last_commands=%s",
+                        leader, "stalled" if stalled else "timeout",
+                        current_monotonic - formation_started_at, maximum_distance,
+                        math.degrees(maximum_yaw), last_best, progress_age,
+                        formation_deadline - now,
+                        tuple(round(float(value), 3) for value in reference_pose),
+                        formation_state_summary(poses, targets, formation_commands),
+                        {rid: tuple(round(float(value), 3) for value in command)
+                         for rid, command in formation_commands.items()})
+                    formation_commands = {}
                     self.relative_position_status.emit(
                         state["hold_id"],
                         _t("自动摆正未完成：未检测到有效进展。" if stalled
                            else "自动摆正超时。保持相对位置仍在运行。"))
                     continue
-                state["moving"] = True
+                commands = {}
                 for rid, target in targets.items():
-                    command = formation_velocity(
+                    commands[rid] = formation_velocity(
                         poses[rid], target,
                         position_tolerance=_FORMATION_ALIGN_POSITION_TOLERANCE_M,
                         yaw_tolerance=_FORMATION_ALIGN_YAW_TOLERANCE_RAD,
                         max_speed=_FORMATION_ALIGN_SPEED_MPS,
                         max_yaw_rate=_FORMATION_ALIGN_YAW_RATE_RAD_S,
                     )
+                if current_monotonic - last_formation_log_at >= _FORMATION_LOG_INTERVAL_S:
+                    last_formation_log_at = current_monotonic
+                    logger.info(
+                        "主界面队形跟踪 reference=%s elapsed_s=%.1f max_distance_m=%.3f "
+                        "max_yaw_deg=%.1f metric=%.3f best=%.3f progress_age_s=%.2f "
+                        "deadline_in_s=%.1f reference_pose=%s followers=%s",
+                        leader, current_monotonic - formation_started_at,
+                        maximum_distance, math.degrees(maximum_yaw), metric,
+                        formation_best if formation_best is not None else metric,
+                        current_monotonic - formation_progress_at,
+                        formation_deadline - now,
+                        tuple(round(float(value), 3) for value in reference_pose),
+                        formation_state_summary(poses, targets, commands))
+                state["moving"] = True
+                formation_commands = dict(commands)
+                for rid, command in commands.items():
                     if not self._motion.dispatch(
                             self._group_dispatch_set(state["motion_tickets"]),
                             self._motion_conn,
@@ -2377,6 +2502,14 @@ class RobotManager(QObject):
                                 pubs[rid], SPORT_CMD["Move"],
                                 dict(zip(("x", "y", "z"), command))),
                             intent=(("hold", state["hold_id"]), state["intent"])):
+                        logger.warning(
+                            "主界面队形指令被拒绝 reference=%s hold=%s robot=%s command=%r "
+                            "expected_intent=%r actual_intent=%r context_ok=%s tickets=%r",
+                            leader, state["hold_id"], rid, command, state["intent"],
+                            self._motion.intent(("hold", state["hold_id"])),
+                            self.motion_context_current(state["motion_tickets"]),
+                            {robot_id: str(self._motion.status(robot_id))
+                             for robot_id in ids})
                         raise RuntimeError(_t("控制任务已取消或连接已变化"))
                 continue
             if formation is None:
@@ -2397,6 +2530,9 @@ class RobotManager(QObject):
                         and self._auto_correction_streams_free(ids)
                         and self._auto_correction_allowed(state)):
                     last_auto_at = current_monotonic
+                    logger.info(
+                        "主界面相对位置自动核验开始 reference=%s devices=%s idle_s=%.2f",
+                        leader, ids, current_monotonic - idle_since)
                     auto_task = asyncio.create_task(
                         self._auto_correct_relative_position(state))
                     state["auto_correction_task"] = auto_task
@@ -2404,6 +2540,9 @@ class RobotManager(QObject):
             idle_since = None
             idle_poses = None
             if auto_task is not None and not auto_task.done():
+                logger.info(
+                    "主界面手动输入抢占后台点云核验 reference=%s axes=%r",
+                    leader, control[1:])
                 auto_task.cancel()
 
             recovery = [robot for robot in state["robots"] if robot.needs_recovery]

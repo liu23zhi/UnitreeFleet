@@ -1,6 +1,7 @@
 """Computer-side formation layout editor for manual Go2 alignment."""
 from __future__ import annotations
 
+import logging
 import math
 
 from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
@@ -20,6 +21,8 @@ from formation_layout import (
     preset_slots,
 )
 from i18n import tr
+
+logger = logging.getLogger("unitree.ui")
 
 
 _PRESET_LABELS = (
@@ -295,6 +298,12 @@ class FormationLayoutDialog(QDialog):
             self._ids, self._reference_id, self._preset_combo.currentData(),
             self._spacing_spin.value(), columns=self._columns_spin.value(),
             current_slots=self._starting_slots)
+        logger.info(
+            "队形对话框应用预设 preset=%s reference=%s spacing=%.2f columns=%s "
+            "starting_slots=%r slots=%r",
+            self._preset_combo.currentData(), self._reference_id,
+            self._spacing_spin.value(), self._columns_spin.value(),
+            self._starting_slots, slots)
         self._set_slots(slots)
 
     def _set_slots(self, slots):
@@ -331,13 +340,20 @@ class FormationLayoutDialog(QDialog):
             slots = normalize_slots(
                 self._ids, self._reference_id, self._current_slots())
         except ValueError as exc:
+            logger.warning(
+                "队形对话框参数校验失败 error=%s reference=%s raw_slots=%r",
+                exc, self._reference_id, self._current_slots())
             QMessageBox.warning(self, tr("队形参数无效"), str(exc))
             return
+        logger.info("队形对话框接受布局 reference=%s slots=%r",
+                    self._reference_id, slots)
         self.layout = slots
         self.mode = "layout"
         self.accept()
 
     def _choose_straighten(self):
+        logger.info("队形对话框选择仅摆正方向 reference=%s current_slots=%r",
+                    self._reference_id, self._current_slots())
         self.layout = None
         self.mode = "straighten"
         self.accept()

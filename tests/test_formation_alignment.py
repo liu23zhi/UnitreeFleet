@@ -128,6 +128,45 @@ class FormationAlignmentTests(unittest.TestCase):
             state = self.manager._manual_hold_state
             self.assertEqual(state["formation_result"], "aligned")
 
+    def test_formation_logs_start_progress_commands_and_completion(self):
+        layout = {
+            "reference": (0.0, 0.0, 0.0),
+            "follower": (0.0, 0.5, 0.0),
+        }
+        with patch.multiple(
+                "backend",
+                _AUTO_CORRECTION_IDLE_S=1000.0,
+                _AUTO_CORRECTION_INTERVAL_S=1000.0), \
+                self.assertLogs("unitree.backend", level="INFO") as captured:
+            startup = self.manager.start_manual_formation(
+                self.ids, layout=layout)
+            self._wait_for_subscriptions()
+            self._publish_pose("reference")
+            self._publish_pose("follower")
+            self.assertEqual(startup.result(timeout=2), "manual")
+            deadline = time.monotonic() + 2.0
+            issued = False
+            while time.monotonic() < deadline:
+                self._publish_pose("reference")
+                self._publish_pose("follower")
+                if any(any(abs(value) > 1e-6 for value in move.values())
+                       for move in self._moves("follower")):
+                    issued = True
+                    break
+                time.sleep(0.02)
+            self.assertTrue(issued)
+            self.assertTrue(self._wait_until(
+                lambda: (state := self.manager._manual_hold_state) is not None
+                and state.get("formation_spec") is None
+                and state.get("formation_result") == "aligned",
+                follower=(0.0, -0.5, 0.0)))
+        text = "\n".join(captured.output)
+        self.assertIn("主界面队形自动调整开始", text)
+        self.assertIn("主界面队形跟踪", text)
+        self.assertIn("followers=", text)
+        self.assertIn("主界面队形自动调整完成", text)
+        self.assertIn("last_commands=", text)
+
     def test_formation_waits_for_running_auto_correction_before_moving(self):
         started = threading.Event()
         release = threading.Event()
