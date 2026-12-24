@@ -1964,21 +1964,22 @@ class ControlPanel(QWidget):
             self._manual_hold_status.setWordWrap(True)
             mg_v.addWidget(self._manual_hold_status)
             self._update_manual_hold_controls()
-        v.addWidget(move_group)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(6)
+        content_layout.addWidget(move_group)
         if robot_type == "go2":
             self._go2_tab = Go2ControlTab(self._mgr)
-            content = QWidget()
-            content_layout = QVBoxLayout(content)
-            content_layout.setContentsMargins(0, 0, 0, 0)
             content_layout.addWidget(self._build_precision_group())
-            content_layout.addWidget(self._go2_tab)
-            scroll.setWidget(content)
+            content_layout.addWidget(self._go2_tab, 1)
         else:
             self._g1_tab = G1ControlTab(self._mgr)
-            scroll.setWidget(self._g1_tab)
+            content_layout.addWidget(self._g1_tab, 1)
+        scroll.setWidget(content)
         v.addWidget(scroll, 1)
         return page
 
@@ -2070,18 +2071,27 @@ class ControlPanel(QWidget):
         v.setContentsMargins(6, 6, 6, 6)
         v.setSpacing(6)
 
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(6)
+
         note = QLabel(tr("ℹ️  同时选中了 Go2 和 G1 机器人 — 混合模式下仅显示移动控制"))
         note.setStyleSheet("color:#fab387; font-size:12px;")
         note.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        v.addWidget(note)
+        content_layout.addWidget(note)
 
         move_group = QGroupBox(tr("移动控制（全部选中的机器人）"))
         mg_v       = QVBoxLayout(move_group)
         mg_v.setContentsMargins(4, 8, 4, 4)
         panel = self._make_movement_panel("mixed")
         mg_v.addWidget(panel)
-        v.addWidget(move_group)
-        v.addStretch()
+        content_layout.addWidget(move_group)
+        content_layout.addStretch()
+        scroll.setWidget(content)
+        v.addWidget(scroll, 1)
         return page
 
     def _connect_signals(self):

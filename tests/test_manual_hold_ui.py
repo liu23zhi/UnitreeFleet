@@ -87,6 +87,24 @@ class ManualHoldUiTests(unittest.TestCase):
             self.assertGreater(send.call_args.args[2], 0)
             self.assertTrue(self.manager.motion_context_current(send.call_args.kwargs["context"]))
 
+    def test_movement_buttons_keep_full_height_and_do_not_overlap_in_a_short_window(self):
+        self.panel.resize(1000, 500)
+        self.panel.show()
+        self.app.processEvents()
+        movement = self.panel._mvpanel_go2
+        self.assertGreaterEqual(movement.height(), movement.minimumSizeHint().height())
+        self.assertLessEqual(
+            movement._btn_fwd.geometry().bottom(),
+            movement._btn_stop.geometry().top(),
+        )
+        self.assertLessEqual(
+            movement._btn_stop.geometry().bottom(),
+            movement._btn_back.geometry().top(),
+        )
+        self.assertLessEqual(
+            movement._btn_back.geometry().bottom(), movement.height(),
+        )
+
     def test_formation_buttons_are_available_before_calibration(self):
         self.assertFalse(self.panel._manual_hold_check.isEnabled())
         self.assertTrue(self.panel._formation_layout_btn.isEnabled())
