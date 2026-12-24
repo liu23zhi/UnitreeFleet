@@ -50,6 +50,21 @@ class RelativePositionTests(unittest.TestCase):
             (0.0, 0.0, 0.0),
         )
 
+    def test_formation_velocity_can_use_tighter_tolerance_and_lower_speed(self):
+        self.assertEqual(
+            formation_velocity(
+                (0.0, 0.0, 0.0), (0.06, 0.0, 0.0),
+                position_tolerance=0.07,
+            ),
+            (0.0, 0.0, 0.0),
+        )
+        command = formation_velocity(
+            (0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
+            position_tolerance=0.05, max_speed=0.10,
+        )
+        self.assertAlmostEqual(command[0], 0.10)
+        self.assertEqual(command[1:], (0.0, 0.0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,6 +87,21 @@ class ManualHoldUiTests(unittest.TestCase):
             self.assertGreater(send.call_args.args[2], 0)
             self.assertTrue(self.manager.motion_context_current(send.call_args.kwargs["context"]))
 
+    def test_auto_formation_starts_hold_without_a_second_hold_request(self):
+        self.manager.set_ground_alignment("reference", self.transforms, self.frames)
+        startup = Future()
+        with patch.object(self.manager, "start_manual_formation",
+                          return_value=startup) as start, \
+                patch.object(self.manager, "start_manual_relative_position_hold") as hold:
+            self.assertFalse(self.panel._manual_hold_check.isChecked())
+            self.panel._start_manual_formation(straighten=True)
+
+        self.assertTrue(self.panel._manual_hold_check.isChecked())
+        start.assert_called_once_with(self.ids, layout=None, straighten=True)
+        hold.assert_not_called()
+        self.assertIs(self.panel._manual_hold_future, startup)
+        startup.set_result("manual")
+
     def test_failed_hold_clears_input_before_ordinary_control_resumes(self):
         self.manager.set_ground_alignment("reference", self.transforms, self.frames)
         with patch.object(self.manager, "start_manual_relative_position_hold",

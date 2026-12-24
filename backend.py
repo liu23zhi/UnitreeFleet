@@ -63,6 +63,11 @@ _FORMATION_SLOWDOWN_ERROR_M = 0.10
 _FORMATION_PAUSE_ERROR_M = 0.30
 _FORMATION_CRUISE_SPEED_MPS = 0.60
 _FORMATION_MAX_SPEED_MPS = 0.75
+_FORMATION_ALIGN_POSITION_TOLERANCE_M = 0.05
+_FORMATION_ALIGN_YAW_TOLERANCE_RAD = math.radians(3.0)
+_FORMATION_ALIGN_SPEED_MPS = 0.18
+_FORMATION_ALIGN_YAW_RATE_RAD_S = 0.25
+_FORMATION_ALIGN_STALL_S = 5.0
 # Idle point-cloud refresh for the manual formation hold.  Only small,
 # physically plausible corrections are accepted, and only while every robot is
 # stationary and the LiDAR stream is free for passive preview.
@@ -1315,13 +1320,93 @@ class RobotManager(QObject):
         cutoff = self._motion.intent(("hold", hold_id), revoke=True) - 1
         return self._submit(self._stop_relative_position_hold_async(hold_id, through=cutoff))
 
-    def start_manual_relative_position_hold(self, robot_ids, reference_id=None):
+    def start_manual_relative_position_hold(self, robot_ids, reference_id=None, *, formation=None):
         ids = tuple(dict.fromkeys(robot_ids))
         return self._start_in_context(("hold", "manual"), ids,
             lambda tickets, version: self._start_manual_relative_position_hold_async(
-                list(ids), reference_id, expected=tickets, intent=version))
+                list(ids), reference_id, expected=tickets, intent=version,
+                formation=formation))
 
-    async def _start_manual_relative_position_hold_async(self, robot_ids, reference_id, *, expected=None, intent=None):
+    def start_manual_formation(self, robot_ids, *, layout=None, straighten=False,
+                               reference_id=None):
+        """Start or redirect the manual hold to a computer-defined formation.
+
+        ``layout`` maps every selected robot to ``(forward_m, left_m, yaw_deg)``
+        relative to the reference robot.  ``straighten`` keeps current relative
+        positions and aligns every follower to the reference heading.
+        """
+        from formation_layout import normalize_slots
+
+        ids = tuple(dict.fromkeys(robot_ids))
+        if len(ids) < 2:
+            raise ValueError(_t("自动摆正至少需要两台 Go2"))
+        if (layout is None) == (not straighten):
+            raise ValueError(_t("请选择队形排布或仅摆正方向"))
+        calibration = self._manual_hold_calibration(ids)
+        if calibration is None:
+            raise RuntimeError(_t("请先校准当前选中的所有 Go2"))
+        state = self._manual_hold_state
+        if state is not None and tuple(state["robot_ids"]) == ids:
+            fixed_reference = state["reference_id"]
+            if reference_id not in (None, fixed_reference):
+                raise RuntimeError(_t("自动摆正沿用当前基准设备"))
+            reference_id = fixed_reference
+            if straighten:
+                spec = {"mode": "straighten"}
+            else:
+                slots = normalize_slots(ids, reference_id, layout)
+                spec = {"mode": "layout", "slots": {
+                    rid: (slot.forward_m, slot.left_m, slot.yaw_deg)
+                    for rid, slot in slots.items()
+                }}
+            return self._submit(self._apply_manual_formation_async(state, spec))
+        if ("manual" in self._relative_position_hold_start_tasks
+                or "manual" in self._relative_position_hold_tasks):
+            raise RuntimeError(_t("相对位置保持正在启动，请稍后再试"))
+        if reference_id is not None and reference_id not in ids:
+            raise ValueError(_t("基准设备不在选中的设备中"))
+        reference_id = reference_id or (
+            calibration[0] if calibration[0] in ids else ids[0])
+        if straighten:
+            spec = {"mode": "straighten"}
+        else:
+            slots = normalize_slots(ids, reference_id, layout)
+            spec = {"mode": "layout", "slots": {
+                rid: (slot.forward_m, slot.left_m, slot.yaw_deg)
+                for rid, slot in slots.items()
+            }}
+        return self.start_manual_relative_position_hold(
+            ids, reference_id, formation=spec)
+
+    def cancel_manual_formation(self, robot_ids=None) -> Future:
+        ids = None if robot_ids is None else tuple(dict.fromkeys(robot_ids))
+        return self._submit(self._cancel_manual_formation_async(ids))
+
+    async def _cancel_manual_formation_async(self, robot_ids):
+        state = self._manual_hold_state
+        if state is None or (robot_ids is not None
+                             and tuple(state["robot_ids"]) != robot_ids):
+            return
+        if state.get("formation_spec") is None:
+            return
+        state["formation_spec"] = None
+        state["formation_revision"] = state.get("formation_revision", 0) + 1
+        state["formation_result"] = "cancelled"
+        self.relative_position_status.emit(state["hold_id"], _t("已取消自动摆正。"))
+
+    async def _apply_manual_formation_async(self, state, spec):
+        if self._manual_hold_state is not state:
+            raise RuntimeError(_t("相对位置保持已停止"))
+        state["formation_spec"] = spec
+        state["formation_revision"] = state.get("formation_revision", 0) + 1
+        state["formation_result"] = None
+        state["input"] = None
+        self.relative_position_status.emit(
+            state["hold_id"], _t("已收到队形排布，准备自动调整。"))
+        return state["hold_id"]
+
+    async def _start_manual_relative_position_hold_async(self, robot_ids, reference_id, *, expected=None, intent=None,
+                                                         formation=None):
         calibration = self._manual_hold_calibration(robot_ids)
         if calibration is None:
             raise RuntimeError(_t("请先校准当前选中的所有 Go2"))
@@ -1329,7 +1414,8 @@ class RobotManager(QObject):
         if reference_id is None:
             reference_id = calibrated_reference if calibrated_reference in robot_ids else robot_ids[0]
         return await self._prepare_relative_position_hold(
-            robot_ids, transforms, reference_id, "manual", calibration=calibration, expected=expected, intent=intent)
+            robot_ids, transforms, reference_id, "manual", calibration=calibration,
+            expected=expected, intent=intent, formation=formation)
 
     def update_manual_relative_position_input(self, robot_ids, lx, ly, rx, *, context=None):
         if self._rec_hook:
@@ -1459,7 +1545,8 @@ class RobotManager(QObject):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _prepare_relative_position_hold(self, robot_ids: List[str], ground_markers: dict,
-                                              reference_id: str, hold_id: str, *, calibration=None, expected=None, intent=None):
+                                              reference_id: str, hold_id: str, *, calibration=None,
+                                              expected=None, intent=None, formation=None):
         if (hold_id in self._relative_position_hold_start_tasks
                 or hold_id in self._relative_position_hold_tasks):
             raise RuntimeError(_t("相对位置保持已在执行"))
@@ -1652,6 +1739,9 @@ class RobotManager(QObject):
                 "inherited_playback": inherited,
                 "intent": intent,
                 "hold_id": hold_id,
+                "formation_spec": formation,
+                "formation_revision": 0,
+                "formation_result": None,
             }
             if calibration is not None:
                 state.update(input=None, moving=False)
@@ -1808,7 +1898,8 @@ class RobotManager(QObject):
 
     def _auto_correction_allowed(self, state):
         """Whether an idle, still-calibrated hold may consume passive LiDAR data."""
-        if self._manual_hold_state is not state or state.get("paused"):
+        if (self._manual_hold_state is not state or state.get("paused")
+                or state.get("formation_spec") is not None):
             return False
         control = state.get("input")
         if control is not None and time.monotonic() - control[0] <= 0.35:
@@ -2012,7 +2103,10 @@ class RobotManager(QObject):
                     logger.debug("自动修正停止雷达预览失败 [%s]", rid, exc_info=True)
 
     async def _run_manual_relative_position_hold(self, state):
-        from relative_position import estimate_ground_pose, formation_drive_velocity, formation_target_pose
+        from relative_position import (
+            estimate_ground_pose, formation_drive_velocity, formation_target_pose,
+            formation_velocity,
+        )
 
         ids = state["robot_ids"]
         leader = state["reference_id"]
@@ -2038,6 +2132,11 @@ class RobotManager(QObject):
         idle_since = None
         idle_poses = None
         last_auto_at = -math.inf
+        active_formation_revision = None
+        active_formation_slots = {}
+        formation_best = None
+        formation_deadline = 0.0
+        formation_progress_at = 0.0
 
         while True:
             await asyncio.sleep(0.08)
@@ -2061,6 +2160,161 @@ class RobotManager(QObject):
                 last_auto_at = time.monotonic()
             control = state["input"]
             current_monotonic = time.monotonic()
+            formation = state.get("formation_spec")
+            formation_revision = state.get("formation_revision", 0)
+            input_active = control is not None and current_monotonic - control[0] <= 0.35
+            if formation is not None and input_active:
+                state["formation_spec"] = None
+                state["formation_revision"] = formation_revision + 1
+                state["formation_result"] = "cancelled"
+                formation = None
+                active_formation_revision = None
+                active_formation_slots = {}
+                self.relative_position_status.emit(
+                    state["hold_id"], _t("手动输入优先，已取消自动摆正。"))
+            if formation is not None and not input_active:
+                if formation_revision != active_formation_revision:
+                    if auto_task is not None and not auto_task.done():
+                        auto_task.cancel()
+                    self._stop_manual_hold_group(state)
+                    poses_now = map_poses(state["latest_poses"])
+                    reference_now = poses_now[leader]
+                    if formation.get("mode") == "straighten":
+                        cosine, sine = math.cos(reference_now[2]), math.sin(reference_now[2])
+                        active_formation_slots = {}
+                        for rid in ids:
+                            if rid == leader:
+                                continue
+                            dx = poses_now[rid][0] - reference_now[0]
+                            dy = poses_now[rid][1] - reference_now[1]
+                            active_formation_slots[rid] = (
+                                cosine * dx + sine * dy,
+                                -sine * dx + cosine * dy,
+                                0.0,
+                            )
+                    else:
+                        active_formation_slots = {
+                            rid: (float(value[0]), float(value[1]),
+                                  math.radians(float(value[2])))
+                            for rid, value in formation.get("slots", {}).items()
+                            if rid != leader
+                        }
+                    active_formation_revision = formation_revision
+                    formation_best = None
+                    formation_progress_at = current_monotonic
+                    maximum_distance = 0.0
+                    maximum_yaw = 0.0
+                    for rid, slot in active_formation_slots.items():
+                        target = formation_target_pose(
+                            reference_now, (0.0, 0.0, 0.0, 0.0),
+                            (slot[0], slot[1], 0.0, slot[2]))
+                        maximum_distance = max(
+                            maximum_distance, math.dist(poses_now[rid][:2], target[:2]))
+                        maximum_yaw = max(
+                            maximum_yaw,
+                            abs(math.remainder(target[2] - poses_now[rid][2], math.tau)),
+                        )
+                    formation_deadline = now + min(
+                        120.0, 15.0 + maximum_distance / 0.10 + maximum_yaw / 0.15)
+                    self.relative_position_status.emit(
+                        state["hold_id"], _t("正在按队形自动调整，机器人会低速移动。"))
+                    idle_since = None
+                    idle_poses = None
+                recovery = [robot for robot in state["robots"] if robot.needs_recovery]
+                if recovery:
+                    self._stop_manual_hold_group(state)
+                    for robot in recovery:
+                        self._send_precision_command(pubs[robot.id], SPORT_CMD["RecoveryStand"], {})
+                        robot.needs_recovery = False
+                    recover_until = now + 0.6
+                if now < recover_until:
+                    continue
+                poses = map_poses(state["latest_poses"])
+                reference_pose = poses[leader]
+                targets = {
+                    rid: formation_target_pose(
+                        reference_pose, (0.0, 0.0, 0.0, 0.0),
+                        (slot[0], slot[1], 0.0, slot[2]))
+                    for rid, slot in active_formation_slots.items()
+                }
+                maximum_distance = 0.0
+                maximum_yaw = 0.0
+                for rid, target in targets.items():
+                    maximum_distance = max(
+                        maximum_distance, math.dist(poses[rid][:2], target[:2]))
+                    maximum_yaw = max(
+                        maximum_yaw,
+                        abs(math.remainder(target[2] - poses[rid][2], math.tau)),
+                    )
+                if (maximum_distance <= _FORMATION_ALIGN_POSITION_TOLERANCE_M
+                        and maximum_yaw <= _FORMATION_ALIGN_YAW_TOLERANCE_RAD):
+                    self._stop_manual_hold_group(state)
+                    offsets = {
+                        leader: (poses[leader][0], poses[leader][1], 0.0, poses[leader][2])
+                    }
+                    offsets.update({
+                        rid: (target[0], target[1], 0.0, target[2])
+                        for rid, target in targets.items()
+                    })
+                    radius = max(
+                        math.hypot(offsets[rid][0] - offsets[leader][0],
+                                   offsets[rid][1] - offsets[leader][1])
+                        for rid in ids)
+                    state["formation_spec"] = None
+                    state["formation_revision"] = formation_revision + 1
+                    state["formation_result"] = "aligned"
+                    active_formation_revision = None
+                    active_formation_slots = {}
+                    formation_best = None
+                    slowing = False
+                    idle_since = None
+                    idle_poses = None
+                    last_auto_at = time.monotonic()
+                    self.relative_position_status.emit(
+                        state["hold_id"], _t("自动摆正完成，已建立新的队形。"))
+                    continue
+                metric = maximum_distance + 0.3 * maximum_yaw
+                if formation_best is None or metric < formation_best - 0.01:
+                    formation_best = metric
+                    formation_progress_at = current_monotonic
+                stalled = current_monotonic - formation_progress_at > _FORMATION_ALIGN_STALL_S
+                timed_out = now > formation_deadline
+                if stalled or timed_out:
+                    self._stop_manual_hold_group(state)
+                    state["formation_spec"] = None
+                    state["formation_revision"] = formation_revision + 1
+                    state["formation_result"] = "stalled" if stalled else "timeout"
+                    active_formation_revision = None
+                    active_formation_slots = {}
+                    formation_best = None
+                    last_auto_at = time.monotonic()
+                    self.relative_position_status.emit(
+                        state["hold_id"],
+                        _t("自动摆正未完成：未检测到有效进展。" if stalled
+                           else "自动摆正超时。保持相对位置仍在运行。"))
+                    continue
+                state["moving"] = True
+                for rid, target in targets.items():
+                    command = formation_velocity(
+                        poses[rid], target,
+                        position_tolerance=_FORMATION_ALIGN_POSITION_TOLERANCE_M,
+                        yaw_tolerance=_FORMATION_ALIGN_YAW_TOLERANCE_RAD,
+                        max_speed=_FORMATION_ALIGN_SPEED_MPS,
+                        max_yaw_rate=_FORMATION_ALIGN_YAW_RATE_RAD_S,
+                    )
+                    if not self._motion.dispatch(
+                            self._group_dispatch_set(state["motion_tickets"]),
+                            self._motion_conn,
+                            lambda rid=rid, command=command: self._send_precision_command(
+                                pubs[rid], SPORT_CMD["Move"],
+                                dict(zip(("x", "y", "z"), command))),
+                            intent=(("hold", state["hold_id"]), state["intent"])):
+                        raise RuntimeError(_t("控制任务已取消或连接已变化"))
+                continue
+            if formation is None:
+                active_formation_revision = None
+                active_formation_slots = {}
+                formation_best = None
             if control is None or current_monotonic - control[0] > 0.35:
                 self._stop_manual_hold_group(state)
                 poses = {rid: state["latest_poses"][rid] for rid in ids}

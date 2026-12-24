@@ -46,6 +46,7 @@ from precision_controls import PrecisionMoveInputs
 from go2_safety_panel import Go2SafetyPanel
 from dialogs import AddByIPDialog, AutoAddDialog, ConfirmDeleteDialog, EditRobotDialog
 from mapping_dialog import MappingDialog
+from formation_dialog import FormationLayoutDialog
 from live_preview_panel import LivePreviewPanel
 from choreography import (ChoreoEditorDialog, ChoreoLibraryDialog,
                           ChoreoScript, RecordingSession, CHOREO_AUTO_DIR,
@@ -1927,9 +1928,19 @@ class ControlPanel(QWidget):
             self._manual_calibrate_btn.setStyleSheet(_ACTION_BTN)
             self._manual_calibrate_btn.clicked.connect(self._open_mapping_dialog)
             hold_row.addWidget(self._manual_calibrate_btn)
+            self._formation_layout_btn = QPushButton(tr("队形排布"))
+            self._formation_layout_btn.setStyleSheet(_ACTION_BTN)
+            self._formation_layout_btn.setToolTip(tr("在电脑上设置队形，让机器狗自动调整位置和朝向"))
+            self._formation_layout_btn.clicked.connect(self._open_formation_layout_dialog)
+            hold_row.addWidget(self._formation_layout_btn)
+            self._auto_straighten_btn = QPushButton(tr("自动摆正"))
+            self._auto_straighten_btn.setStyleSheet(_ACTION_BTN)
+            self._auto_straighten_btn.setToolTip(tr("保持当前相对站位，只把各设备朝向对齐到基准设备"))
+            self._auto_straighten_btn.clicked.connect(self._auto_straighten)
+            hold_row.addWidget(self._auto_straighten_btn)
             self._manual_hold_stop_btn = QPushButton(tr("停止移动"))
             self._manual_hold_stop_btn.setStyleSheet(_ACTION_BTN)
-            self._manual_hold_stop_btn.clicked.connect(self._stop_manual_hold_movement)
+            self._manual_hold_stop_btn.clicked.connect(self._stop_manual_hold_or_formation)
             hold_row.addWidget(self._manual_hold_stop_btn)
             hold_row.addStretch()
             mg_v.addLayout(hold_row)
@@ -2073,10 +2084,14 @@ class ControlPanel(QWidget):
         self._manual_hold_check.setVisible(multi_go2)
         self._manual_calibrate_btn.setVisible(multi_go2)
         self._manual_hold_stop_btn.setVisible(multi_go2)
+        self._formation_layout_btn.setVisible(multi_go2)
+        self._auto_straighten_btn.setVisible(multi_go2)
         self._manual_hold_status.setVisible(multi_go2)
         self._manual_hold_check.setEnabled(calibrated)
         self._manual_calibrate_btn.setEnabled(connected)
         self._manual_hold_stop_btn.setEnabled(self._manual_hold_check.isChecked())
+        self._formation_layout_btn.setEnabled(calibrated)
+        self._auto_straighten_btn.setEnabled(calibrated)
         if not self._manual_hold_check.isChecked():
             self._manual_hold_status.setText(tr(
                 "已校准" if calibrated else
@@ -2119,6 +2134,84 @@ class ControlPanel(QWidget):
         if hold_id == "manual" and self._manual_hold_check.isChecked():
             self._manual_hold_check.setChecked(False)
             self._manual_hold_status.setText(tr("保持相对位置已停止：{error}", error=error))
+
+    def _stop_manual_hold_or_formation(self):
+        self._stop_manual_hold_movement()
+        self._mgr.cancel_manual_formation(self._robot_ids)
+
+    def _formation_reference(self):
+        alignment = self._mgr.ground_alignment
+        if alignment and alignment[0] in self._robot_ids:
+            return alignment[0]
+        return self._robot_ids[0]
+
+    def _formation_names(self):
+        names = {}
+        for rid in self._robot_ids:
+            robot = self._mgr.get_robot(rid)
+            names[rid] = robot.name if robot else rid
+        return names
+
+    def _hold_is_starting(self):
+        return self._manual_hold_future is not None and not self._manual_hold_future.done()
+
+    def _open_formation_layout_dialog(self):
+        if self._hold_is_starting():
+            self._manual_hold_status.setText(tr("保持任务正在启动，请稍后再试"))
+            return
+        if not self._mgr.can_hold_manual_relative_position(self._robot_ids):
+            self._manual_hold_status.setText(tr("请先校准当前选中的所有 Go2"))
+            return
+        reference_id = self._formation_reference()
+        dialog = FormationLayoutDialog(
+            self._robot_ids, self._formation_names(), reference_id, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dialog.mode == "straighten":
+            self._start_manual_formation(straighten=True)
+        else:
+            self._start_manual_formation(layout=dialog.layout)
+
+    def _auto_straighten(self):
+        if self._hold_is_starting():
+            self._manual_hold_status.setText(tr("保持任务正在启动，请稍后再试"))
+            return
+        if not self._mgr.can_hold_manual_relative_position(self._robot_ids):
+            self._manual_hold_status.setText(tr("请先校准当前选中的所有 Go2"))
+            return
+        reply = QMessageBox.question(
+            self, tr("自动摆正"),
+            tr("将保持当前相对站位，把所有设备朝向对齐到基准设备。\n"
+               "机器人会以低速自动移动，确定继续吗？"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._start_manual_formation(straighten=True)
+
+    def _start_manual_formation(self, *, layout=None, straighten=False):
+        if self._hold_is_starting():
+            self._manual_hold_status.setText(tr("保持任务正在启动，请稍后再试"))
+            return
+        if not self._mgr.can_hold_manual_relative_position(self._robot_ids):
+            self._manual_hold_status.setText(tr("请先校准当前选中的所有 Go2"))
+            return
+        self._stop_manual_hold_movement(stop_joystick=True)
+        was_checked = self._manual_hold_check.isChecked()
+        if not was_checked:
+            with QSignalBlocker(self._manual_hold_check):
+                self._manual_hold_check.setChecked(True)
+        try:
+            self._manual_hold_future = self._mgr.start_manual_formation(
+                self._robot_ids, layout=layout, straighten=straighten)
+        except Exception as exc:
+            if not was_checked:
+                with QSignalBlocker(self._manual_hold_check):
+                    self._manual_hold_check.setChecked(False)
+            self._manual_hold_status.setText(tr("自动摆正未开始：{error}", error=str(exc)))
+            return
+        self._manual_hold_status.setText(tr("正在准备自动摆正…"))
+        self._update_manual_hold_controls()
 
     # ── 公开 API ──
 

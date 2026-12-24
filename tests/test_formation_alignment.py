@@ -1,0 +1,168 @@
+import json
+import logging
+import math
+import os
+import time
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import QApplication
+
+with patch("logging.handlers.RotatingFileHandler",
+           return_value=logging.NullHandler()):
+    from backend import (
+        ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager,
+    )
+from unitree_webrtc_connect.constants import RTC_TOPIC, SPORT_CMD
+
+from test_relative_position_backend import _FakeRobot
+
+
+class FormationAlignmentTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.manager = RobotManager()
+        self.ids = ["reference", "follower"]
+        self.robots = {}
+        for rid in self.ids:
+            robot = RobotInfo(rid, rid, ROBOT_TYPE_GO2)
+            robot.status = STATUS_CONNECTED
+            robot.conn = _FakeRobot(rid)
+            self.manager.robots[rid] = robot
+            self.robots[rid] = robot
+        self.manager.set_ground_alignment(
+            "reference",
+            {"reference": (0.0, 0.0, 0.0, 0.0),
+             "follower": (0.0, 1.0, 0.0, 0.0)},
+            {"reference": "odom", "follower": "odom"},
+        )
+
+    def tearDown(self):
+        self.manager.shutdown()
+        self.manager._thread.join(timeout=3)
+
+    def _wait_for_subscriptions(self):
+        topic = RTC_TOPIC["LIDAR_LOCALIZATION_ODOM"]
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if all(topic in robot.conn.datachannel.pub_sub.subscriptions
+                   for robot in self.robots.values()):
+                return
+            time.sleep(0.01)
+        self.fail("formation telemetry subscriptions did not start")
+
+    def _publish_pose(self, robot_id, x=0.0, y=0.0, yaw=0.0):
+        callback = self.robots[robot_id].conn.datachannel.pub_sub.subscriptions[
+            RTC_TOPIC["LIDAR_LOCALIZATION_ODOM"]]
+        callback({"header": {"frame_id": "odom"}, "pose": {"pose": {
+            "position": {"x": x, "y": y, "z": 0.0},
+            "orientation": {
+                "x": 0.0, "y": 0.0,
+                "z": math.sin(yaw / 2), "w": math.cos(yaw / 2),
+            },
+        }}})
+
+    def _moves(self, robot_id):
+        entries = self.robots[robot_id].conn.datachannel.pub_sub.published
+        result = []
+        for topic, data, *_ in entries:
+            if (topic == RTC_TOPIC["SPORT_MOD"]
+                    and data["header"]["identity"]["api_id"] == SPORT_CMD["Move"]):
+                result.append(json.loads(data["parameter"]))
+        return result
+
+    def _wait_until(self, predicate, *, reference=(0.0, 0.0, 0.0),
+                    follower=(0.0, 0.0, 0.0), timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._publish_pose("reference", *reference)
+            self._publish_pose("follower", *follower)
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return predicate()
+
+    def test_layout_starts_hold_moves_follower_and_completes(self):
+        layout = {
+            "reference": (0.0, 0.0, 0.0),
+            "follower": (0.0, 0.5, 0.0),
+        }
+        with patch.multiple(
+                "backend",
+                _AUTO_CORRECTION_IDLE_S=1000.0,
+                _AUTO_CORRECTION_INTERVAL_S=1000.0):
+            startup = self.manager.start_manual_formation(
+                self.ids, layout=layout)
+            self._wait_for_subscriptions()
+            self._publish_pose("reference")
+            self._publish_pose("follower")
+            self.assertEqual(startup.result(timeout=2), "manual")
+
+            deadline = time.monotonic() + 2
+            move = None
+            while time.monotonic() < deadline:
+                self._publish_pose("reference")
+                self._publish_pose("follower")
+                moves = [entry for entry in self._moves("follower")
+                         if entry.get("y", 0.0) < -0.05]
+                if moves:
+                    move = moves[-1]
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(move)
+            self.assertLess(move["y"], -0.05)
+            self.assertEqual(self._moves("reference"), [])
+
+            self.assertTrue(self._wait_until(
+                lambda: (state := self.manager._manual_hold_state) is not None
+                and state.get("formation_spec") is None
+                and state.get("formation_result") == "aligned",
+                follower=(0.0, -0.5, 0.0)))
+            state = self.manager._manual_hold_state
+            self.assertEqual(state["formation_result"], "aligned")
+
+    def test_straighten_applied_to_active_hold_rotates_follower(self):
+        with patch.multiple(
+                "backend",
+                _AUTO_CORRECTION_IDLE_S=1000.0,
+                _AUTO_CORRECTION_INTERVAL_S=1000.0):
+            startup = self.manager.start_manual_relative_position_hold(
+                self.ids, "reference")
+            self._wait_for_subscriptions()
+            self._publish_pose("reference")
+            self._publish_pose("follower", yaw=math.pi / 2)
+            self.assertEqual(startup.result(timeout=2), "manual")
+
+            apply = self.manager.start_manual_formation(
+                self.ids, straighten=True)
+            self.assertEqual(apply.result(timeout=1), "manual")
+            deadline = time.monotonic() + 2
+            turn = None
+            while time.monotonic() < deadline:
+                self._publish_pose("reference")
+                self._publish_pose("follower", yaw=math.pi / 2)
+                turns = [entry for entry in self._moves("follower")
+                         if entry.get("z", 0.0) < -0.05]
+                if turns:
+                    turn = turns[-1]
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(turn)
+            self.assertLess(turn["z"], -0.05)
+
+            self.assertTrue(self._wait_until(
+                lambda: (state := self.manager._manual_hold_state) is not None
+                and state.get("formation_spec") is None
+                and state.get("formation_result") == "aligned",
+                follower=(0.0, 0.0, 0.0)))
+            state = self.manager._manual_hold_state
+            self.assertEqual(state["formation_result"], "aligned")
+
+
+if __name__ == "__main__":
+    unittest.main()
