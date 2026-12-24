@@ -187,7 +187,7 @@ class ManualHoldUiTests(unittest.TestCase):
             "reference": FormationSlot(0.0, 0.0, 0.0),
             "follower": FormationSlot(0.0, 0.8, 0.0),
         }
-        with patch.object(self.manager, "manual_relative_slots", return_value=slots), \
+        with patch.object(self.manager, "manual_relative_slots", return_value=slots) as slots_mock, \
                 patch.object(self.manager, "can_hold_manual_relative_position",
                              return_value=True), \
                 patch.object(self.panel, "_start_manual_formation") as start:
@@ -195,6 +195,12 @@ class ManualHoldUiTests(unittest.TestCase):
             self.assertIsNotNone(self.panel._pending_dance_resume)
             self.assertTrue(self.panel._dance_resume_timer.isActive())
             self.panel._dance_resume_timer.stop()
+            # Simulate the displacement caused by the dance: the post-dance
+            # slots differ, but auto-return must still use the pre-dance ones.
+            slots_mock.return_value = {
+                "reference": FormationSlot(0.0, 0.0, 0.0),
+                "follower": FormationSlot(0.3, -0.6, 20.0),
+            }
             self.panel._manual_hold_check.blockSignals(True)
             self.panel._manual_hold_check.setChecked(False)
             self.panel._manual_hold_check.blockSignals(False)

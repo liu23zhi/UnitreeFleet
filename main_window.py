@@ -2209,6 +2209,9 @@ class ControlPanel(QWidget):
         self._cancel_pending_dance_resume("stop_actions")
 
     def _on_go2_action_requested(self, api_id, label):
+        # Snapshot the formation before the dance.  Post-dance poses must never
+        # become the new target, otherwise displacements would be remembered
+        # instead of being corrected back to the pre-dance relative layout.
         dance_ids = {aid for aid, _name in GO2_ACTIONS.get("舞蹈动作", ())}
         if api_id not in dance_ids:
             self._cancel_pending_dance_resume(f"action:{label}")
