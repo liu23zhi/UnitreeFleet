@@ -85,6 +85,68 @@ def formation_target_pose(reference_pose: Sequence[float], reference_marker,
     )
 
 
+def formation_safe_target(current_pose: Sequence[float], reference_pose: Sequence[float],
+                          slot: Sequence[float], final_target: Sequence[float], *,
+                          clearance_m: float, margin_m: float,
+                          angle_step_rad: float) -> tuple[float, float, float]:
+    """Route a follower around the reference instead of cutting across it.
+
+    The returned waypoint is either the final target or a point on an
+    outward/orbital arc around the reference.  The next controller cycle
+    recomputes it from the current pose, producing a safe curved approach for
+    large side changes without needing a persistent waypoint queue.
+    """
+    current = tuple(float(value) for value in current_pose)
+    reference = tuple(float(value) for value in reference_pose)
+    final = tuple(float(value) for value in final_target)
+    forward_target, left_target = float(slot[0]), float(slot[1])
+    if (not all(math.isfinite(value) for value in (*current, *reference, *final,
+                                                     forward_target, left_target))
+            or not math.isfinite(clearance_m) or clearance_m <= 0
+            or not math.isfinite(margin_m) or margin_m < 0
+            or not math.isfinite(angle_step_rad) or angle_step_rad <= 0):
+        raise ValueError("formation route parameters must be finite and positive")
+    if math.dist(current[:2], final[:2]) <= 0.05:
+        # Straighten: position is already effectively at the target.
+        return final
+
+    cosine, sine = math.cos(reference[2]), math.sin(reference[2])
+    dx, dy = current[0] - reference[0], current[1] - reference[1]
+    current_forward = cosine * dx + sine * dy
+    current_left = -sine * dx + cosine * dy
+    current_radius = math.hypot(current_forward, current_left)
+
+    move_x, move_y = forward_target - current_forward, left_target - current_left
+    length_sq = move_x * move_x + move_y * move_y
+    if length_sq <= 1e-12:
+        closest_radius = current_radius
+    else:
+        along = max(0.0, min(1.0, -(current_forward * move_x + current_left * move_y) / length_sq))
+        closest_radius = math.hypot(current_forward + along * move_x,
+                                    current_left + along * move_y)
+    if closest_radius >= clearance_m:
+        return final
+
+    target_radius = math.hypot(forward_target, left_target)
+    safe_radius = max(current_radius, target_radius, clearance_m + margin_m)
+    if current_radius < clearance_m:
+        # Move outward first; changing angle at a radius inside the keep-out
+        # circle is what made the old straight-line path graze the reference.
+        waypoint_angle = math.atan2(current_left, current_forward)
+    else:
+        delta = math.remainder(math.atan2(left_target, forward_target)
+                               - math.atan2(current_left, current_forward), math.tau)
+        step = max(-angle_step_rad, min(angle_step_rad, delta))
+        waypoint_angle = math.atan2(current_left, current_forward) + step
+    waypoint_forward = safe_radius * math.cos(waypoint_angle)
+    waypoint_left = safe_radius * math.sin(waypoint_angle)
+    return (
+        reference[0] + cosine * waypoint_forward - sine * waypoint_left,
+        reference[1] + sine * waypoint_forward + cosine * waypoint_left,
+        final[2],
+    )
+
+
 def formation_velocity(current_pose: Sequence[float], target_pose: Sequence[float], *,
                        position_tolerance: float = 0.08,
                        yaw_tolerance: float = math.radians(4.0),
@@ -144,6 +206,7 @@ def formation_drive_velocity(current_pose, target_pose, reference_pose,
 
 __all__ = [
     "estimate_ground_pose",
+    "formation_safe_target",
     "formation_target_pose",
     "formation_velocity",
     "ground_marker_to_map_pose",

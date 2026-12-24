@@ -3,6 +3,7 @@ import unittest
 
 from relative_position import (
     estimate_ground_pose,
+    formation_safe_target,
     formation_velocity,
     ground_marker_to_map_pose,
 )
@@ -64,6 +65,41 @@ class RelativePositionTests(unittest.TestCase):
         )
         self.assertAlmostEqual(command[0], 0.10)
         self.assertEqual(command[1:], (0.0, 0.0))
+
+    def test_formation_safe_target_orbits_the_reference_instead_of_cutting_across(self):
+        reference = (0.0, 0.0, 0.0)
+        slot = (0.0, 0.8, 0.0)
+        final = (slot[0], slot[1], math.radians(slot[2]))
+        waypoint = formation_safe_target(
+            (0.8, 0.0, 0.0), reference, slot, final,
+            clearance_m=0.75, margin_m=0.04, angle_step_rad=math.radians(10.0),
+        )
+        self.assertAlmostEqual(waypoint[0], 0.8 * math.cos(math.radians(10.0)))
+        self.assertAlmostEqual(waypoint[1], 0.8 * math.sin(math.radians(10.0)))
+        self.assertAlmostEqual(waypoint[2], 0.0)
+
+    def test_formation_safe_target_moves_outward_when_starting_inside_margin(self):
+        reference = (0.0, 0.0, 0.0)
+        slot = (0.8, 0.0, 0.0)
+        final = (slot[0], slot[1], math.radians(slot[2]))
+        start = (0.33, 0.5715, 0.0)
+        waypoint = formation_safe_target(
+            start, reference, slot, final,
+            clearance_m=0.75, margin_m=0.04, angle_step_rad=math.radians(10.0),
+        )
+        self.assertAlmostEqual(math.hypot(*waypoint[:2]), 0.8)
+        self.assertAlmostEqual(math.atan2(waypoint[1], waypoint[0]),
+                               math.atan2(start[1], start[0]))
+
+    def test_formation_safe_target_keeps_a_safe_direct_target(self):
+        reference = (0.0, 0.0, 0.0)
+        slot = (0.0, 0.8, 0.0)
+        final = (slot[0], slot[1], math.radians(slot[2]))
+        waypoint = formation_safe_target(
+            (0.0, 1.0, 0.0), reference, slot, final,
+            clearance_m=0.75, margin_m=0.04, angle_step_rad=math.radians(10.0),
+        )
+        self.assertEqual(waypoint, final)
 
     def test_formation_velocity_uses_minimum_approach_speed_and_idle_axes(self):
         command = formation_velocity(

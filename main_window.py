@@ -2264,8 +2264,7 @@ class ControlPanel(QWidget):
             self, tr("自动摆正"),
             tr("将保持当前相对站位，把所有设备朝向对齐到基准设备。\n"
                "若尚未校准，会先打开点云校准；确认校准后自动继续。\n"
-               "调整期间会临时关闭跟随设备的 Go2 避障（完成或中止后恢复），"
-               "请确认设备与目标路线周围没有障碍。\n"
+               "调整期间 Go2 避障保持开启；请确认设备与目标路线周围没有障碍。\n"
                "机器人会以低速自动移动，确定继续吗？"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -2279,7 +2278,7 @@ class ControlPanel(QWidget):
             self._queue_formation_after_calibration("straighten")
 
     def _start_manual_formation(self, *, layout=None, straighten=False,
-                                disable_avoidance=True):
+                                disable_avoidance=False):
         logger.info(
             "主界面开始队形请求 mode=%s layout=%r disable_avoidance=%s devices=%s reference=%s "
             "calibrated=%s hold_checked=%s hold_future_pending=%s",
