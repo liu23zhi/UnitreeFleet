@@ -2332,6 +2332,7 @@ class RobotManager(QObject):
         formation_deadline = 0.0
         formation_progress_at = 0.0
         formation_progress_poses = {}
+        formation_clearance_recovering = False
         formation_waiting = False
         formation_started_at = 0.0
         last_formation_log_at = 0.0
@@ -2475,6 +2476,7 @@ class RobotManager(QObject):
                     formation_best = None
                     formation_progress_at = current_monotonic
                     formation_progress_poses = {rid: tuple(poses_now[rid]) for rid in ids}
+                    formation_clearance_recovering = False
                     maximum_distance = 0.0
                     maximum_yaw = 0.0
                     initial_targets = {}
@@ -2538,33 +2540,6 @@ class RobotManager(QObject):
                         distance = math.dist(poses[first][:2], poses[second][:2])
                         if closest_pair is None or distance < closest_pair[2]:
                             closest_pair = (first, second, distance)
-                if (closest_pair is not None
-                        and closest_pair[2] < _FORMATION_EMERGENCY_CLEARANCE_M):
-                    self._stop_manual_hold_group(state)
-                    await set_formation_avoidance(False)
-                    state["formation_spec"] = None
-                    state["formation_revision"] = formation_revision + 1
-                    state["formation_result"] = "clearance"
-                    state["formation_rebase_pending"] = True
-                    active_formation_revision = None
-                    active_formation_slots = {}
-                    formation_best = None
-                    formation_progress_poses = {}
-                    formation_waiting = False
-                    last_auto_at = time.monotonic()
-                    logger.warning(
-                        "主界面队形安全间距触发中止 reference=%s pair=%s distance_m=%.3f "
-                        "minimum_m=%.2f elapsed_s=%.1f reference_pose=%s",
-                        leader, closest_pair[:2], closest_pair[2],
-                        _FORMATION_EMERGENCY_CLEARANCE_M,
-                        current_monotonic - formation_started_at,
-                        tuple(round(float(value), 3) for value in reference_pose))
-                    self.relative_position_status.emit(
-                        state["hold_id"],
-                        _t("检测到设备间距过近（{distance:.2f} m），已停止队形调整。"
-                           "请先手动将设备分开到至少 0.80 m 后重试。",
-                           distance=closest_pair[2]))
-                    continue
                 targets = {
                     rid: formation_target_pose(
                         reference_pose, (0.0, 0.0, 0.0, 0.0),
@@ -2579,6 +2554,74 @@ class RobotManager(QObject):
                         angle_step_rad=_FORMATION_ORBIT_STEP_RAD)
                     for rid, target in targets.items()
                 }
+                close_pairs = []
+                for index, first in enumerate(ids):
+                    for second in ids[index + 1:]:
+                        distance = math.dist(poses[first][:2], poses[second][:2])
+                        if distance < _FORMATION_EMERGENCY_CLEARANCE_M:
+                            close_pairs.append((first, second, distance))
+                if close_pairs:
+                    recovery_ok = True
+                    if not formation_clearance_recovering:
+                        logger.warning(
+                            "主界面队形间距恢复开始 reference=%s pairs=%r",
+                            leader, [(a, b, round(d, 3)) for a, b, d in close_pairs])
+                        formation_clearance_recovering = True
+                    for first, second, distance in close_pairs:
+                        if leader not in (first, second):
+                            recovery_ok = False
+                            break
+                        other = second if first == leader else first
+                        route = routes.get(other)
+                        if route is None:
+                            recovery_ok = False
+                            break
+                        route_distance = math.dist(route[:2], reference_pose[:2])
+                        if route_distance <= distance + 0.02:
+                            recovery_ok = False
+                            break
+                    if recovery_ok:
+                        for rid in routes:
+                            current_distance = math.dist(poses[rid][:2], reference_pose[:2])
+                            route = routes[rid]
+                            route_distance = math.dist(route[:2], reference_pose[:2])
+                            if (current_distance < _FORMATION_EMERGENCY_CLEARANCE_M
+                                    and route_distance > current_distance + 0.02):
+                                # Back away without changing heading first.  The
+                                # normal formation controller resumes as soon as
+                                # the pair is outside the emergency radius.
+                                routes[rid] = (route[0], route[1], poses[rid][2])
+                    else:
+                        self._stop_manual_hold_group(state)
+                        await set_formation_avoidance(False)
+                        state["formation_spec"] = None
+                        state["formation_revision"] = formation_revision + 1
+                        state["formation_result"] = "clearance"
+                        state["formation_rebase_pending"] = True
+                        active_formation_revision = None
+                        active_formation_slots = {}
+                        formation_best = None
+                        formation_progress_poses = {}
+                        formation_waiting = False
+                        last_auto_at = time.monotonic()
+                        logger.warning(
+                            "主界面队形安全间距触发中止 reference=%s pair=%s distance_m=%.3f "
+                            "minimum_m=%.2f elapsed_s=%.1f reference_pose=%s",
+                            leader, closest_pair[:2] if closest_pair else None,
+                            closest_pair[2] if closest_pair else 0.0,
+                            _FORMATION_EMERGENCY_CLEARANCE_M,
+                            current_monotonic - formation_started_at,
+                            tuple(round(float(value), 3) for value in reference_pose))
+                        self.relative_position_status.emit(
+                            state["hold_id"],
+                            _t("检测到设备间距过近（{distance:.2f} m），已停止队形调整。"
+                               "请先手动将设备分开到至少 0.80 m 后重试。",
+                               distance=closest_pair[2] if closest_pair else 0.0))
+                        formation_clearance_recovering = False
+                        continue
+                elif formation_clearance_recovering:
+                    logger.info("主界面队形间距恢复完成 reference=%s", leader)
+                    formation_clearance_recovering = False
                 maximum_distance = 0.0
                 maximum_yaw = 0.0
                 for rid, target in targets.items():
