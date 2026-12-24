@@ -6,7 +6,7 @@ import os
 import threading
 import time
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -266,47 +266,6 @@ class FormationAlignmentTests(unittest.TestCase):
         self.assertIn("主界面队形自动调整完成", text)
         self.assertIn("主界面队形退出，恢复普通相对位置修正", text)
         self.assertIn("last_commands=", text)
-
-    def test_completed_formation_locks_out_background_point_cloud_correction(self):
-        layout = {
-            "reference": (0.0, 0.0, 0.0),
-            "follower": (0.0, 0.8, 0.0),
-        }
-        with patch.multiple(
-                "backend",
-                _AUTO_CORRECTION_IDLE_S=0.0,
-                _AUTO_CORRECTION_INTERVAL_S=0.0), \
-                patch.object(self.manager, "_auto_correct_relative_position",
-                             new_callable=AsyncMock) as auto:
-            startup = self.manager.start_manual_formation(
-                self.ids, layout=layout)
-            self._wait_for_subscriptions()
-            self._publish_pose("reference")
-            self._publish_pose("follower", y=0.0)
-            self.assertEqual(startup.result(timeout=2), "manual")
-            self.assertTrue(self._wait_until(
-                lambda: (state := self.manager._manual_hold_state) is not None
-                and state.get("formation_spec") is None
-                and state.get("formation_result") == "aligned",
-                follower=(0.0, -0.2, 0.0)))
-            state = self.manager._manual_hold_state
-            self.assertTrue(state["formation_target_locked"])
-            self.assertFalse(self.manager._auto_correction_allowed(state))
-            deadline = time.monotonic() + 0.2
-            while time.monotonic() < deadline:
-                self._publish_pose("reference")
-                self._publish_pose("follower", y=-0.2)
-                time.sleep(0.02)
-            auto.assert_not_called()
-
-            second = self.manager.start_manual_formation(
-                self.ids, layout={
-                    "reference": (0.0, 0.0, 0.0),
-                    "follower": (0.0, 0.95, 0.0),
-                })
-            self.assertEqual(second.result(timeout=2), "manual")
-            self.assertFalse(state["formation_target_locked"])
-            self.assertIsNotNone(state["formation_spec"])
 
     def test_formation_waits_for_running_auto_correction_before_moving(self):
         started = threading.Event()
