@@ -19,10 +19,14 @@ dependencies = [
     "numpy",
     "packaging",
     "sounddevice",
-    "pyaudio",
     "pydub",
+    "audioop-lts; python_version >= '3.13'",
     "opencv-python"
 ]
+
+[project.optional-dependencies]
+# Only examples/go2/audio/live_audio/live_recv_audio.py uses PyAudio.
+live-audio = ["pyaudio"]
 
 [project.scripts]
 unitree-fetch-aes-key = "unitree_webrtc_connect._cli:main"
