@@ -13,6 +13,7 @@ main_window.py — 主窗口 + 所有面板
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from concurrent.futures import CancelledError, Future
@@ -2375,9 +2376,26 @@ class ControlPanel(QWidget):
         else:
             self._queue_formation_after_calibration("straighten")
 
+    def _layout_needs_avoidance_off(self, layout):
+        if not layout:
+            return False
+        reference = self._formation_reference()
+        for rid, slot in layout.items():
+            if rid == reference:
+                continue
+            if hasattr(slot, "forward_m"):
+                forward, left = slot.forward_m, slot.left_m
+            else:
+                forward, left = slot[0], slot[1]
+            if math.hypot(forward, left) < 1.05:
+                return True
+        return False
+
     def _start_manual_formation(self, *, layout=None, straighten=False,
-                                disable_avoidance=False):
+                                disable_avoidance=None):
         self._cancel_pending_dance_resume("formation_request")
+        if disable_avoidance is None:
+            disable_avoidance = self._layout_needs_avoidance_off(layout)
         logger.info(
             "主界面开始队形请求 mode=%s layout=%r disable_avoidance=%s devices=%s reference=%s "
             "calibrated=%s hold_checked=%s hold_future_pending=%s",

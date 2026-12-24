@@ -178,6 +178,20 @@ class ManualHoldUiTests(unittest.TestCase):
         self.assertIs(self.panel._manual_hold_future, startup)
         startup.set_result("manual")
 
+    def test_close_layout_temporarily_disables_avoidance(self):
+        self.manager.set_ground_alignment("reference", self.transforms, self.frames)
+        layout = {
+            "reference": FormationSlot(0.0, 0.0, 0.0),
+            "follower": FormationSlot(0.0, 0.8, 0.0),
+        }
+        startup = Future()
+        with patch.object(self.manager, "start_manual_formation",
+                          return_value=startup) as start:
+            self.panel._start_manual_formation(layout=layout)
+        start.assert_called_once_with(self.ids, layout=layout, straighten=False,
+                                      disable_avoidance=True)
+        startup.set_result("manual")
+
     def test_dance_action_restores_pre_dance_formation_after_pause(self):
         self.manager.set_ground_alignment("reference", self.transforms, self.frames)
         self.panel._manual_hold_check.blockSignals(True)
