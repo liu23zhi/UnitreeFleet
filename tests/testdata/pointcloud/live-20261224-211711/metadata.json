@@ -16,6 +16,12 @@
   "metadata": {
     "source": "direct_local_webrtc_lidar",
     "capture_seconds": 4.0,
+    "observed_placement": {
+      "image": "observed-placement.jpg",
+      "image_sha256": "45e454d40861ff22d20156419891fb988fa2126aad3e2ede1db4f80fa186d93a",
+      "description": "斜向错位摆放：画面左侧机器狗在前，右侧机器狗在后；两机机头大致都朝向相机一侧，略有夹角。",
+      "identity_mapping": "照片中没有标识两台机器狗的名称，front_left/back_right 与设备名的对应关系未确认。"
+    },
     "devices": {
       "机构的": {
         "name": "机构的",

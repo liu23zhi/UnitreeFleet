@@ -1,0 +1,100 @@
+{
+  "stage": "live-read",
+  "created_at": "2026-12-24T21:24:51.226269+08:00",
+  "clouds": {
+    "机构的": {
+      "file": "01-cloud.pcd",
+      "points": 26400,
+      "frame": "odom"
+    },
+    "宇凡的": {
+      "file": "02-cloud.pcd",
+      "points": 39184,
+      "frame": "odom"
+    }
+  },
+  "metadata": {
+    "source": "direct_local_webrtc_lidar",
+    "capture_seconds": 4.0,
+    "observed_placement": {
+      "image": "observed-placement.jpg",
+      "image_sha256": "e05befd31565808b2da1aa41e9b639fed53108a3a6078711606942510cb6a46c",
+      "description": "两机左右相邻，机头大致都朝向画面右侧且机身近乎平行；画面右侧一只略靠近相机，左侧一只略靠后。",
+      "identity_mapping": "照片中没有标识两台机器狗的名称，左右与设备名的对应关系未确认。"
+    },
+    "devices": {
+      "机构的": {
+        "name": "机构的",
+        "ip": "192.168.110.7",
+        "sn": "B42D1000QAM8G80U",
+        "frames": 30,
+        "source_points": 773918,
+        "empty_frames": 0,
+        "unsupported_frames": 0,
+        "pose": [
+          -0.19762,
+          0.573956,
+          0.315793,
+          1.7728271021425495
+        ],
+        "center": [
+          -0.139539190272797,
+          0.2903930933259563,
+          0.315793
+        ],
+        "frame": "odom",
+        "first_frame": {
+          "frame": "odom",
+          "stamp": 1798119000.0,
+          "resolution_m": 0.05,
+          "points": 25784
+        },
+        "last_frame": {
+          "frame": "odom",
+          "stamp": 1798119000.0,
+          "resolution_m": 0.05,
+          "points": 25808
+        },
+        "errors": [],
+        "unique_points": 26400,
+        "robot_type": "go2"
+      },
+      "宇凡的": {
+        "name": "宇凡的",
+        "ip": "192.168.110.238",
+        "sn": "B42D1000Q1LD25G0",
+        "frames": 31,
+        "source_points": 1189208,
+        "empty_frames": 0,
+        "unsupported_frames": 0,
+        "pose": [
+          -0.289864,
+          0.206329,
+          0.315877,
+          1.2142495421917503
+        ],
+        "center": [
+          -0.3908937107819056,
+          -0.06491682953351466,
+          0.315877
+        ],
+        "frame": "odom",
+        "first_frame": {
+          "frame": "odom",
+          "stamp": 1798119000.0,
+          "resolution_m": 0.05,
+          "points": 38324
+        },
+        "last_frame": {
+          "frame": "odom",
+          "stamp": 1798119000.0,
+          "resolution_m": 0.05,
+          "points": 38397
+        },
+        "errors": [],
+        "unique_points": 39184,
+        "robot_type": "go2"
+      }
+    }
+  }
+}
