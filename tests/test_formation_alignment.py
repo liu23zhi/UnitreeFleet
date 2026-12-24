@@ -1,7 +1,9 @@
+import asyncio
 import json
 import logging
 import math
 import os
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -125,6 +127,62 @@ class FormationAlignmentTests(unittest.TestCase):
                 follower=(0.0, -0.5, 0.0)))
             state = self.manager._manual_hold_state
             self.assertEqual(state["formation_result"], "aligned")
+
+    def test_formation_waits_for_running_auto_correction_before_moving(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        async def blocking_correction(_state):
+            started.set()
+            await asyncio.to_thread(release.wait)
+
+        try:
+            with patch.multiple(
+                    "backend",
+                    _AUTO_CORRECTION_IDLE_S=0.0,
+                    _AUTO_CORRECTION_INTERVAL_S=0.0), \
+                    patch.object(self.manager, "_auto_correction_streams_free",
+                                 return_value=True), \
+                    patch.object(self.manager, "_auto_correct_relative_position",
+                                 side_effect=blocking_correction):
+                startup = self.manager.start_manual_relative_position_hold(
+                    self.ids, "reference")
+                self._wait_for_subscriptions()
+                self._publish_pose("reference")
+                self._publish_pose("follower", yaw=math.pi / 2)
+                self.assertEqual(startup.result(timeout=2), "manual")
+                self.assertTrue(started.wait(2.0))
+
+                apply = self.manager.start_manual_formation(
+                    self.ids, straighten=True)
+                self.assertEqual(apply.result(timeout=1), "manual")
+                deadline = time.monotonic() + 0.4
+                while time.monotonic() < deadline:
+                    self._publish_pose("reference")
+                    self._publish_pose("follower", yaw=math.pi / 2)
+                    time.sleep(0.02)
+                self.assertEqual(self._moves("follower"), [])
+
+                release.set()
+                deadline = time.monotonic() + 2.0
+                turn = None
+                while time.monotonic() < deadline:
+                    self._publish_pose("reference")
+                    self._publish_pose("follower", yaw=math.pi / 2)
+                    turns = [entry for entry in self._moves("follower")
+                             if entry.get("z", 0.0) < -0.05]
+                    if turns:
+                        turn = turns[-1]
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(turn)
+                self.assertTrue(self._wait_until(
+                    lambda: (state := self.manager._manual_hold_state) is not None
+                    and state.get("formation_spec") is None
+                    and state.get("formation_result") == "aligned",
+                    follower=(0.0, 0.0, 0.0)))
+        finally:
+            release.set()
 
     def test_layout_can_be_applied_while_manual_hold_is_already_running(self):
         layout = {

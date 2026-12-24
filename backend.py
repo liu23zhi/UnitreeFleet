@@ -2177,6 +2177,7 @@ class RobotManager(QObject):
         formation_best = None
         formation_deadline = 0.0
         formation_progress_at = 0.0
+        formation_waiting = False
 
         while True:
             await asyncio.sleep(0.08)
@@ -2210,12 +2211,26 @@ class RobotManager(QObject):
                 formation = None
                 active_formation_revision = None
                 active_formation_slots = {}
+                formation_waiting = False
                 self.relative_position_status.emit(
                     state["hold_id"], _t("手动输入优先，已取消自动摆正。"))
             if formation is not None and not input_active:
                 if formation_revision != active_formation_revision:
                     if auto_task is not None and not auto_task.done():
-                        auto_task.cancel()
+                        # The point-cloud solver runs in a worker thread and
+                        # cannot be interrupted by Task.cancel().  Sending
+                        # formation commands while it runs starves the 80 ms
+                        # control loop and makes yaw correction look stalled.
+                        if not formation_waiting:
+                            self._stop_manual_hold_group(state)
+                            formation_waiting = True
+                            logger.info(
+                                "主界面队形自动调整等待后台点云核验 reference=%s", leader)
+                            self.relative_position_status.emit(
+                                state["hold_id"],
+                                _t("等待后台点云自动核验完成，再开始队形调整。"))
+                        continue
+                    formation_waiting = False
                     self._stop_manual_hold_group(state)
                     poses_now = map_poses(state["latest_poses"])
                     reference_now = poses_now[leader]
@@ -2368,6 +2383,7 @@ class RobotManager(QObject):
                 active_formation_revision = None
                 active_formation_slots = {}
                 formation_best = None
+                formation_waiting = False
             if control is None or current_monotonic - control[0] > 0.35:
                 self._stop_manual_hold_group(state)
                 poses = {rid: state["latest_poses"][rid] for rid in ids}
