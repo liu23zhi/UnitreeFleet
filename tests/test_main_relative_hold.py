@@ -3,7 +3,7 @@ import os
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 
@@ -228,6 +228,27 @@ class MainRelativeHoldTests(unittest.TestCase):
             self._publish_pose("reference")
             self._publish_pose("follower")
         self.assertEqual(self.manager.ground_alignment[1]["follower"], original)
+
+    def test_manual_sport_action_stops_hold_then_sends_command(self):
+        for robot in self.robots.values():
+            robot.conn.datachannel.pub_sub.publish_request_new = AsyncMock(
+                return_value={"data": {"header": {"status": {"code": 0}}}})
+        self._start_idle_calibrated_hold()
+        self.assertIn("manual", self.manager._relative_position_hold_robots)
+
+        self.manager.send_sport_cmd(
+            ["reference", "follower"], SPORT_CMD["StopMove"])
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if (not self.manager._relative_position_hold_robots.get("manual")
+                    and all(robot.conn.datachannel.pub_sub.publish_request_new.await_count >= 1
+                            for robot in self.robots.values())):
+                break
+            time.sleep(0.02)
+
+        self.assertNotIn("manual", self.manager._relative_position_hold_robots)
+        for robot in self.robots.values():
+            robot.conn.datachannel.pub_sub.publish_request_new.assert_awaited()
 
     def test_calibrated_multi_robot_hold_propagates_input_and_stops_group(self):
         self.manager.set_ground_alignment(

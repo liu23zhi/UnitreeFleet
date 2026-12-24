@@ -3175,9 +3175,19 @@ class RobotManager(QObject):
     #   - 每个机器人独立构建 options dict（不共享对象）。
     #   - 使用 asyncio.gather(return_exceptions=True) 并发发送。
 
-    async def _send_sport_cmd_async(self, robot_ids, api_id, parameter, *, tickets, orders):
+    async def _send_sport_cmd_async(self, robot_ids, api_id, parameter, *, tickets, orders,
+                                    preempt_hold: bool = True):
         """Ordinary manual sport requests, with per-device submit/ack/follow-up ordering."""
         cmd_name = next((k for k, v in SPORT_CMD.items() if v == api_id), str(api_id))
+        if preempt_hold and set(robot_ids).intersection(
+                self._relative_position_hold_robots.get("manual", ())):
+            await self._stop_relative_position_hold_async("manual")
+            self.relative_position_failed.emit(
+                "manual", _t("手动动作优先，已停止保持"))
+            # The hold retired its motion generation.  Capture a fresh transport
+            # context, but keep the operator-time order so an older queued action
+            # cannot supersede a newer click while both wait for the hold to end.
+            tickets = self._command_context(robot_ids)
 
         async def send(rid):
             ticket = tickets.get(rid)
@@ -3228,8 +3238,9 @@ class RobotManager(QObject):
             if api_id in (SPORT_CMD["StandUp"], SPORT_CMD["BalanceStand"]):
                 async def recover():
                     await asyncio.sleep(1.5)
-                    await self._send_sport_cmd_async([rid], SPORT_CMD["RecoveryStand"], None,
-                                                     tickets={rid:ticket}, orders={rid:orders[rid]})
+                    await self._send_sport_cmd_async(
+                        [rid], SPORT_CMD["RecoveryStand"], None,
+                        tickets={rid: ticket}, orders={rid: orders[rid]}, preempt_hold=False)
                 self._submit(recover())  # this robot need not wait for a peer's acknowledgement
 
         await asyncio.gather(*(send(rid) for rid in robot_ids))
