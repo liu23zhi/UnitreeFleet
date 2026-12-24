@@ -125,6 +125,75 @@ class MainRelativeHoldTests(unittest.TestCase):
             self.assertGreaterEqual(solver.call_count, 1)
         self.assertEqual(self.manager.ground_alignment[1]["follower"], corrected)
 
+    def test_idle_auto_correction_uses_current_calibration_to_resolve_multiple_candidates(self):
+        corrected = (0.0, -1.1, 0.0, 0.0)
+        far_alias = (0.0, 0.5, 0.0, 0.0)
+
+        async def fake_attach(robot_id, callback):
+            del robot_id
+            callback(
+                np.array([[0.0, 0.0, 0.1], [0.2, 0.0, 0.1]]),
+                SimpleNamespace(frame_id="odom", robot_center=(0.0, 0.0, 0.3)),
+            )
+
+        async def fake_detach(robot_id, callback):
+            del robot_id, callback
+
+        with (
+            patch.multiple(
+                "backend",
+                _AUTO_CORRECTION_IDLE_S=0.05,
+                _AUTO_CORRECTION_INTERVAL_S=0.6,
+                _AUTO_CORRECTION_CAPTURE_S=0.3,
+                _AUTO_CORRECTION_MIN_FRAMES=1,
+                _AUTO_CORRECTION_MIN_POINTS=1,
+            ),
+            patch.object(self.manager, "_attach_lidar_preview", side_effect=fake_attach),
+            patch.object(self.manager, "_detach_lidar_preview", side_effect=fake_detach),
+            patch("lidar_mapping.estimate_planar_preview",
+                  return_value=PlanarPosePreview((far_alias, corrected))) as solver,
+        ):
+            self._start_idle_calibrated_hold()
+            self.assertTrue(self._publish_until(
+                lambda: self.manager.ground_alignment[1]["follower"] == corrected))
+            self.assertGreaterEqual(solver.call_count, 1)
+        self.assertEqual(self.manager.ground_alignment[1]["follower"], corrected)
+
+    def test_idle_auto_correction_rejects_two_candidates_near_calibration(self):
+        first = (0.0, -1.1, 0.0, 0.0)
+        second = (0.0, -0.9, 0.0, 0.0)
+
+        async def fake_attach(robot_id, callback):
+            del robot_id
+            callback(
+                np.array([[0.0, 0.0, 0.1], [0.2, 0.0, 0.1]]),
+                SimpleNamespace(frame_id="odom", robot_center=(0.0, 0.0, 0.3)),
+            )
+
+        async def fake_detach(robot_id, callback):
+            del robot_id, callback
+
+        with (
+            patch.multiple(
+                "backend",
+                _AUTO_CORRECTION_IDLE_S=0.05,
+                _AUTO_CORRECTION_INTERVAL_S=0.6,
+                _AUTO_CORRECTION_CAPTURE_S=0.3,
+                _AUTO_CORRECTION_MIN_FRAMES=1,
+                _AUTO_CORRECTION_MIN_POINTS=1,
+            ),
+            patch.object(self.manager, "_attach_lidar_preview", side_effect=fake_attach),
+            patch.object(self.manager, "_detach_lidar_preview", side_effect=fake_detach),
+            patch("lidar_mapping.estimate_planar_preview",
+                  return_value=PlanarPosePreview((first, second))) as solver,
+        ):
+            self._start_idle_calibrated_hold()
+            self.assertTrue(self._publish_until(lambda: solver.call_count >= 1))
+            time.sleep(0.15)
+            self._publish_pose("reference")
+            self._publish_pose("follower")
+        self.assertEqual(self.manager.ground_alignment[1]["follower"], (0.0, -1.0, 0.0, 0.0))
+
     def test_idle_auto_correction_rejects_implausibly_large_shift(self):
         original = (0.0, -1.0, 0.0, 0.0)
         rejected = (0.0, -1.5, 0.0, 0.0)

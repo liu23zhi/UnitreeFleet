@@ -1926,21 +1926,39 @@ class RobotManager(QObject):
                     snapshots[rid], snapshots[leader],
                     robot_centers=(centers[rid], centers[leader]),
                 )
-                if preview.provisional or len(preview.poses) != 1:
+                if preview.provisional or not preview.poses:
                     logger.info(
                         "主界面相对位置自动修正跳过 reference=%s device=%s provisional=%s candidates=%d",
                         leader, rid, preview.provisional, len(preview.poses))
                     return
-                pose = preview.poses[0]
-                separation = math.dist(
-                    transform_points([centers[rid]], pose)[0][:2],
-                    centers[leader][:2])
-                if separation < _AUTO_CORRECTION_MIN_SEPARATION_M:
-                    logger.info(
-                        "主界面相对位置自动修正拒绝 reference=%s device=%s "
-                        "reason=overlapping_bodies separation_m=%.3f",
-                        leader, rid, separation)
+                previous = calibration[1].get(rid)
+                if previous is None:
                     return
+                plausible = []
+                for candidate in preview.poses:
+                    separation = math.dist(
+                        transform_points([centers[rid]], candidate)[0][:2],
+                        centers[leader][:2])
+                    if separation < _AUTO_CORRECTION_MIN_SEPARATION_M:
+                        continue
+                    shift = math.dist(candidate[:2], previous[:2])
+                    yaw_shift = abs(math.remainder(candidate[3] - previous[3], math.tau))
+                    if (shift > _AUTO_CORRECTION_MAX_SHIFT_M
+                            or yaw_shift > _AUTO_CORRECTION_MAX_YAW_RAD):
+                        continue
+                    plausible.append(candidate)
+                if len(plausible) != 1:
+                    logger.info(
+                        "主界面相对位置自动修正跳过 reference=%s device=%s provisional=%s "
+                        "candidates=%d plausible_near_calibration=%d",
+                        leader, rid, preview.provisional, len(preview.poses), len(plausible))
+                    return
+                pose = plausible[0]
+                if len(preview.poses) > 1:
+                    logger.info(
+                        "主界面相对位置自动修正按当前标定消歧 reference=%s device=%s "
+                        "candidates=%d selected=%r",
+                        leader, rid, len(preview.poses), pose)
                 updates[rid] = pose
             if not self._auto_correction_allowed(state):
                 return

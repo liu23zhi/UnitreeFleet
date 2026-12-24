@@ -143,6 +143,27 @@ class RecentLivePointCloudTests(unittest.TestCase):
         self.assertGreater(lateral, 0.30)
         self.assertLess(abs(math.remainder(heading, math.tau)), math.radians(8))
 
+    def test_shifted_side_by_side_capture_is_unique_and_reciprocal(self):
+        names, (source, target), (source_center, target_center), devices = load_capture(
+            "live-20261224-230407")
+        centers = (source_center, target_center)
+        forward = estimate_planar_candidates(
+            source, target, robot_centers=centers)
+        reverse = estimate_planar_candidates(
+            target, source, robot_centers=centers[::-1])
+
+        self._assert_reciprocal(forward, reverse, centers, 0.05, 2.0)
+        offset = transform_points([source_center], forward[0])[0] - target_center
+        separation = math.hypot(*offset[:2])
+        heading = (
+            devices[names[0]]["pose"][3]
+            + forward[0][3]
+            - devices[names[1]]["pose"][3]
+        )
+        self.assertGreater(separation, 0.45)
+        self.assertLess(separation, 0.9)
+        self.assertLess(abs(math.remainder(heading, math.tau)), math.radians(12))
+
     def test_latest_side_by_side_capture_is_reciprocal_and_consistent(self):
         names, (source, target), (source_center, target_center), devices = load_capture(
             "live-20261224-212451")
