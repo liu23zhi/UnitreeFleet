@@ -364,6 +364,13 @@ _EN: dict[str, str] = {
     "相对位置保持需要所有设备已连接": "Formation control requires all robots to be connected.",
     "相对位置保持设备连接已变化": "A robot connection changed during formation control.",
     "相对位置保持缺少位姿反馈": "Formation control lost pose feedback.",
+    "静止保持等待位姿恢复，暂不接受运动指令。":
+        "Waiting for pose feedback while stationary. Motion commands are blocked.",
+    "反馈中断后站位已变化，请重新校准":
+        "The formation changed during the feedback interruption. Recalibrate before continuing.",
+    "位姿已恢复，继续保持原队形。": "Pose feedback restored. Keeping the original formation.",
+    "保持时两机间距过近（{distance:.2f} m），已停止整组移动。":
+        "Two robots are too close ({distance:.2f} m). The group has been stopped.",
     "相对位置保持已停止": "Formation control stopped",
     "保持相对位置已停止：{error}": "Formation control stopped: {error}",
     "已收到位姿，正在使用 {lidar} 台设备的雷达定位数据保持相对位置。":
@@ -421,6 +428,11 @@ _EN: dict[str, str] = {
     "请先估算设备位置，或为两台设备标记至少两对共同特征":
         "Estimate the robot position or mark at least two matching features on both robots.",
     "精配准已完成，等待确认本组配准": "Refinement complete. Confirm this pair.",
+    "新增离地结构已精配准，请核对后确认本组配准，或标记共同特征重新配准。":
+        "New above-ground features are already aligned. Review and confirm this pair or mark shared features to realign.",
+    "新增离地结构已通过双向精配准，机身中心水平间距 {distance:.2f} m。请核对叠图后确认本组配准。":
+        "New features matched in both directions. The body centers are {distance:.2f} m apart horizontally."
+        " Check the overlay before confirming this pair.",
     "已精配准匹配稳定的方向，弱约束方向保留估算值。请对比点云后确认本组配准。":
         "Well-constrained directions were refined. The weak direction retains its estimate."
         " Compare the clouds before confirming this pair.",

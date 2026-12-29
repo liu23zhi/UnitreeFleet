@@ -37,6 +37,7 @@ from PyQt6.QtWidgets import (
 
 from i18n import tr
 from lidar_mapping import (
+    compose_planar_pose,
     PointCloudMap, estimate_planar_preview, go2_centers_separated, localize_planar_candidates,
     refine_planar_alignment, refine_planar_candidate,
     registration_attempt, synthetic_demo, transform_points,
@@ -116,13 +117,6 @@ _MOTION_FRAME_COUNT = 4
 _MOTION_SCAN_TIMEOUT = 8.0
 
 
-def _compose_pose(parent, child):
-    cosine, sine = math.cos(parent[3]), math.sin(parent[3])
-    return (parent[0] + cosine * child[0] - sine * child[1],
-            parent[1] + sine * child[0] + cosine * child[1],
-            parent[2] + child[2], math.remainder(parent[3] + child[3], math.tau))
-
-
 def _inverse_pose(pose):
     x, y, z, yaw = pose
     cosine, sine = math.cos(yaw), math.sin(yaw)
@@ -140,7 +134,7 @@ def _connected_poses(edges, reference_id):
         target = pending.pop()
         for source, pose in neighbors.get(target, ()):
             if source not in poses:
-                poses[source] = _compose_pose(poses[target], pose)
+                poses[source] = compose_planar_pose(poses[target], pose)
                 pending.append(source)
     return poses
 
@@ -744,6 +738,21 @@ class MappingDialog(QDialog):
         target = self._map_robot_center(maps.get(reference))
         return (source, target) if source is not None and target is not None else None
 
+    @staticmethod
+    def _stationary_preview_updates(cloud):
+        """Only use the short frozen preview, not a walk-around scan."""
+        frames = getattr(cloud, "capture_metadata", {}).get("frames", ())
+        centers = [_metadata_robot_center(frame) for frame in frames]
+        if len(centers) < 2 or any(center is None for center in centers):
+            return None
+        if any(math.dist(center[:2], centers[0][:2]) > .02 for center in centers):
+            return None
+        headings = [frame["pose"][3] for frame in frames if frame.get("pose") is not None]
+        if any(abs(math.remainder(yaw - headings[0], math.tau)) > math.radians(1.5)
+               for yaw in headings):
+            return None
+        return cloud.recent_points()
+
     def _pair_center_offset(self, pair, pose):
         centers = self._pair_robot_centers(pair)
         if centers is None:
@@ -1264,6 +1273,9 @@ class MappingDialog(QDialog):
             if self._pair_provisional:
                 self._status.setText(self._provisional_help())
                 return
+            if self._pair_refined and self._pair_preview_reason == "recent_structure":
+                self._status.setText(tr("新增离地结构已精配准，请核对后确认本组配准，或标记共同特征重新配准。"))
+                return
             self._start_pair_alignment(pair, candidate[2], seed_kind="candidate")
         else:
             self._start_pair_alignment(pair, initial, seed_kind="markers")
@@ -1296,7 +1308,11 @@ class MappingDialog(QDialog):
             self._pair_refined = False
         solver = refine_planar_alignment if initial is not None else estimate_planar_preview
         if initial is None and (centers := self._pair_robot_centers(pair)) is not None:
-            solver = partial(solver, robot_centers=centers)
+            recent = tuple(self._stationary_preview_updates(self._capture_maps[rid])
+                           for rid in pair[::-1])
+            if any(points is None for points in recent):
+                recent = None
+            solver = partial(solver, robot_centers=centers, recent_points=recent)
         elif seed_kind == "candidate":
             solver = refine_planar_candidate
             if self._pair_reciprocal:
@@ -1355,7 +1371,7 @@ class MappingDialog(QDialog):
         edges.pop((source, target), None)
         alternate = _connected_poses(edges, target).get(source)
         if alternate is not None:
-            residual = _compose_pose(_inverse_pose(alternate), pose)
+            residual = compose_planar_pose(_inverse_pose(alternate), pose)
             translation = math.hypot(*residual[:3])
             heading = abs(math.degrees(residual[3]))
             consistent = (translation <= _CYCLE_TRANSLATION_TOLERANCE_M
@@ -1427,7 +1443,7 @@ class MappingDialog(QDialog):
         self._pair_options = poses
         self._pair_provisional = bool(poses and provisional)
         self._pair_reciprocal = bool(poses and reciprocal and not self._pair_provisional)
-        self._pair_preview_reason = reason if self._pair_provisional else ""
+        self._pair_preview_reason = reason if poses else ""
         self._pair_candidate = (*pair, poses[0]) if poses else None
         self._pair_attempt = attempt if poses else None
         self._pair_refined = refined
@@ -1475,6 +1491,7 @@ class MappingDialog(QDialog):
                     result = result.pose
                 provisional = kind == "pair" and result.provisional
                 reason = result.reason if kind == "pair" else ""
+                recent_fit = reason == "recent_structure" and reciprocal and not provisional
                 poses = result.poses if kind == "pair" else ((result,) if result is not None else ())
                 centers = self._pair_robot_centers(context)
                 if centers is not None:
@@ -1494,7 +1511,7 @@ class MappingDialog(QDialog):
                     self._update_mark_views()
                     return True
                 if kind == "pair" or poses:
-                    self._set_pair_options(context, poses, attempt, refined=kind == "refine",
+                    self._set_pair_options(context, poses, attempt, refined=kind == "refine" or recent_fit,
                                            provisional=provisional, reason=reason,
                                            reciprocal=reciprocal or preserve_reciprocal)
                 logger.info("pointcloud_alignment_finished attempt=%s kind=%s candidates=%d elapsed_s=%.2f",
@@ -1513,7 +1530,12 @@ class MappingDialog(QDialog):
                     self._status.setText(tr("发现 {n} 个相近的配准候选，请选择后精配准", n=len(poses)))
                 else:
                     pose = poses[0]
-                    if constrained:
+                    if recent_fit:
+                        offset = self._pair_center_offset(context, pose)
+                        self._status.setText(tr(
+                            "新增离地结构已通过双向精配准，机身中心水平间距 {distance:.2f} m。请核对叠图后确认本组配准。",
+                            distance=math.hypot(*offset[:2])))
+                    elif constrained:
                         self._status.setText(tr(
                             "已精配准匹配稳定的方向，弱约束方向保留估算值。请对比点云后确认本组配准。"))
                     elif kind == "refine":
@@ -1585,7 +1607,7 @@ class MappingDialog(QDialog):
         target, source = pair
         clouds = {}
         transforms = {}
-        if kind == "refine" and poses:
+        if (kind == "refine" or reason == "recent_structure") and poses:
             clouds = {"reference": self._capture_maps[target],
                       "aligned_source": self._capture_maps[source]}
             transforms["aligned_source"] = poses[0]

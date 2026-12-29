@@ -652,6 +652,44 @@ class MappingDialogTests(unittest.TestCase):
         self.assertTrue(dialog._confirm_pair_btn.isEnabled())
         self.assertIn("双向互逆验证", dialog._status.text())
 
+    def test_live_updates_can_be_reviewed_without_refitting_old_voxels(self):
+        dialog = self.dialog
+        path = Path(__file__).parent / "testdata/pointcloud/20261229-updates.npz"
+        with np.load(path) as data:
+            for i, rid in enumerate(("a", "b")):
+                self._add_mock_robot(rid, rid)
+                dialog._target_rows[rid][0].setChecked(True)
+                cloud = PointCloudMap.full_resolution()
+                cloud.add_frame([[0., 0., 0.]])
+                cloud.add_frame(data[f"points0{i}"])
+                cloud.coordinate_frame = "odom"
+                center = data[f"pose0{i}"][:3].tolist()
+                cloud.capture_metadata = {"frames": [
+                    {"robot_center": center} for _ in range(10)]}
+                dialog._capture_maps[rid] = cloud
+        dialog._reference_combo.setCurrentIndex(dialog._reference_combo.findData("a"))
+        dialog._mark_robot_combo.setCurrentIndex(dialog._mark_robot_combo.findData("b"))
+        dialog._update_mark_views()
+        dialog._guess_btn.click()
+        dialog._alignment_future.result(timeout=5)
+        dialog._poll_alignment()
+        self.assertTrue(dialog._confirm_pair_btn.isEnabled())
+        self.assertFalse(dialog._apply_alignment_btn.isEnabled())
+        dialog._compare_btn.click()
+        self.assertIsNone(dialog._alignment_future)
+        self.assertTrue(dialog._confirm_pair_btn.isEnabled())
+        self.assertIsNone(self.manager.ground_alignment)
+
+        # The same cloud cannot certify a stationary fit if one dog moved
+        # during the preview, even if it returned to its starting point.
+        frames = dialog._capture_maps["b"].capture_metadata["frames"]
+        frames[4]["robot_center"] = np.add(frames[4]["robot_center"], [.1, 0, 0])
+        with patch("lidar_mapping._estimate_pair", return_value=PlanarPosePreview(())):
+            dialog._start_pair_alignment(("a", "b"))
+            dialog._alignment_future.result(timeout=5)
+            dialog._poll_alignment()
+        self.assertFalse(dialog._confirm_pair_btn.isEnabled())
+
     def test_unreliable_pair_guess_cannot_be_confirmed(self):
         for robot_id in ("a", "b"):
             self._add_mock_robot(robot_id, robot_id)

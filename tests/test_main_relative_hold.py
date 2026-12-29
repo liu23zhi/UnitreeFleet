@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import time
 import unittest
@@ -242,6 +243,127 @@ class MainRelativeHoldTests(unittest.TestCase):
             self._publish_pose("follower")
         self.assertEqual(self.manager.ground_alignment[1]["follower"], original)
 
+    def test_idle_correction_measures_displacement_at_the_robot_not_odom_zero(self):
+        self._start_idle_calibrated_hold()
+        state = self.manager._manual_hold_state
+        angle = math.radians(6)
+        # A yaw correction at an odometry origin 5 m away moves the dog
+        # by 52 cm. The same rotation about its own center moves it by 0 cm.
+        around_origin = (0., -1., 0., angle)
+        around_body = (5. * (1. - math.cos(angle)), -1. - 5. * math.sin(angle), 0., angle)
+
+        async def attach(rid, callback):
+            callback(np.array([[0., 0., .1]]),
+                     SimpleNamespace(frame_id="odom", robot_center=(5., 0., .3)))
+
+        with (patch.multiple("backend", _AUTO_CORRECTION_MIN_FRAMES=1,
+                             _AUTO_CORRECTION_MIN_POINTS=1),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=attach),
+              patch.object(self.manager, "_detach_lidar_preview", new=AsyncMock()),
+              patch("lidar_mapping.estimate_planar_preview",
+                    return_value=PlanarPosePreview((around_origin, around_body)))):
+            self.manager._submit(self.manager._auto_correct_relative_position(state)).result(2)
+        self.assertEqual(self.manager.ground_alignment[1]["follower"], around_body)
+
+    def test_idle_correction_discards_capture_when_robot_moved_during_solve(self):
+        self._start_idle_calibrated_hold()
+        state = self.manager._manual_hold_state
+
+        async def attach(rid, callback):
+            callback(np.array([[0., 0., .1]]),
+                     SimpleNamespace(frame_id="odom", robot_center=(0., 0., .3)))
+
+        def solve(*args, **kwargs):
+            async def shift():
+                state["latest_poses"]["reference"] = (0.12, 0., 0.)
+            self.manager._submit(shift()).result(1)
+            return PlanarPosePreview(((0., -1.08, 0., 0.),))
+
+        with (patch.multiple("backend", _AUTO_CORRECTION_MIN_FRAMES=1,
+                             _AUTO_CORRECTION_MIN_POINTS=1),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=attach),
+              patch.object(self.manager, "_detach_lidar_preview", new=AsyncMock()),
+              patch("lidar_mapping.estimate_planar_preview", side_effect=solve)):
+            self.manager._submit(self.manager._auto_correct_relative_position(state)).result(2)
+        self.assertEqual(self.manager.ground_alignment[1]["follower"], (0., -1., 0., 0.))
+
+    def test_recent_structure_needs_two_consistent_idle_captures_before_update(self):
+        self._start_idle_calibrated_hold()
+        state = self.manager._manual_hold_state
+        original = (0., -1., 0., 0.)
+        noisy = (0., -.921, 0., math.radians(3.2))
+        corrected = (0., -1.05, 0., 0.)
+        active = set()
+
+        async def attach(rid, cb):
+            self.assertFalse(active)
+            active.add(rid)
+            cb(np.array([[0., 0., .1]]),
+               SimpleNamespace(frame_id="odom", robot_center=(0., 0., .3)))
+
+        async def detach(rid, cb):
+            active.remove(rid)
+
+        previews = [PlanarPosePreview((pose,), reason="recent_structure", reciprocal=True)
+                    for pose in (noisy, corrected, corrected)]
+        with (patch.multiple("backend", _AUTO_CORRECTION_MIN_FRAMES=1,
+                             _AUTO_CORRECTION_MIN_POINTS=1),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=attach),
+              patch.object(self.manager, "_detach_lidar_preview", side_effect=detach),
+              patch("lidar_mapping.estimate_planar_preview", side_effect=previews)):
+            for expected in (original, original, corrected):
+                self.manager._submit(self.manager._auto_correct_relative_position(state)).result(2)
+                self.assertEqual(self.manager.ground_alignment[1]["follower"], expected)
+                self.assertFalse(active)
+
+    def test_idle_replayed_map_is_not_a_new_measurement(self):
+        self._start_idle_calibrated_hold()
+        state = self.manager._manual_hold_state
+
+        async def attach(rid, callback):
+            for _ in range(2):
+                callback(np.array([[1., 2., .4]]),
+                         SimpleNamespace(frame_id="odom", robot_center=(0., 0., .3)))
+
+        with (patch.multiple("backend", _AUTO_CORRECTION_MIN_FRAMES=2,
+                             _AUTO_CORRECTION_MIN_POINTS=1),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=attach),
+              patch.object(self.manager, "_detach_lidar_preview", new=AsyncMock()),
+              patch("lidar_mapping._estimate_pair",
+                    return_value=PlanarPosePreview(((0., -.81, 0., 0.),))) as full):
+            self.manager._submit(self.manager._auto_correct_relative_position(state)).result(2)
+        full.assert_not_called()
+        self.assertEqual(self.manager.ground_alignment[1]["follower"], (0., -1., 0., 0.))
+
+    def test_idle_fit_is_composed_with_the_leaders_saved_map_pose(self):
+        ids = ["reference", "follower"]
+        heading = math.pi / 2
+        self.manager.set_ground_alignment(
+            "other", {"reference": (2., 3., .5, heading), "follower": (3., 3., .5, heading)},
+            dict.fromkeys(ids, "odom"))
+        startup = self.manager.start_manual_relative_position_hold(ids, "reference")
+        self._wait_for_subscriptions()
+        for rid in ids:
+            self._publish_pose(rid)
+        startup.result(2)
+        state = self.manager._manual_hold_state
+
+        async def attach(rid, callback):
+            callback(np.array([[1., 2., .4]]),
+                     SimpleNamespace(frame_id="odom", robot_center=(0., 0., .3)))
+
+        preview = PlanarPosePreview(((0., -1.08, 0., 0.),), reason="recent_structure",
+                                    reciprocal=True)
+        with (patch.multiple("backend", _AUTO_CORRECTION_MIN_FRAMES=1,
+                             _AUTO_CORRECTION_MIN_POINTS=1),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=attach),
+              patch.object(self.manager, "_detach_lidar_preview", new=AsyncMock()),
+              patch("lidar_mapping.estimate_planar_preview", return_value=preview)):
+            for _ in range(2):
+                self.manager._submit(self.manager._auto_correct_relative_position(state)).result(2)
+        np.testing.assert_allclose(self.manager.ground_alignment[1]["follower"],
+                                   (3.08, 3., .5, heading))
+
     def test_manual_sport_action_stops_hold_then_sends_command(self):
         for robot in self.robots.values():
             robot.conn.datachannel.pub_sub.publish_request_new = AsyncMock(
@@ -371,6 +493,65 @@ class MainRelativeHoldTests(unittest.TestCase):
         self.robots["follower"].conn = _FakeRobot("follower")
         self.manager.robot_status_changed.emit("follower", STATUS_CONNECTED, "")
         self.assertFalse(panel._manual_hold_check.isEnabled())
+
+    def test_idle_dropout_waits_without_motion_then_accepts_only_new_input(self):
+        ids = ["reference", "follower"]
+        self._start_idle_calibrated_hold()
+        with patch("backend._PRECISION_TELEMETRY_TIMEOUT", 0.10):
+            time.sleep(.24)
+            self.assertIn("manual", self.manager._relative_position_hold_tasks)
+            self.assertIsNone(self.manager.manual_relative_slots(ids))
+            self.assertTrue(self._publish_until(
+                lambda: self.manager.manual_relative_slots(ids) is not None))
+            self.assertEqual(self._hold_commands("reference"), [])
+            self.assertEqual(self._hold_commands("follower"), [])
+            self.manager.update_manual_relative_position_input(ids, 0, .2, 0).result(1)
+            self.assertTrue(self._publish_until(lambda: bool(self._hold_commands("follower"))))
+            self.assertGreater(self._hold_commands("follower")[-1]["x"], 0.)
+
+    def test_cancel_seen_before_cleanup_stops_group_without_connection_failure(self):
+        self._start_idle_calibrated_hold()
+        ids = ["reference", "follower"]
+        failures = []
+        self.manager.relative_position_failed.connect(lambda *args: failures.append(args))
+        self.manager.update_manual_relative_position_input(ids, 0., .2, 0.).result(1)
+        self.assertTrue(self._publish_until(lambda: bool(self._hold_commands("follower"))))
+        # The public cancel revokes the intent synchronously. A control tick
+        # can see that revocation before the queued cleanup coroutine runs.
+        self.manager._motion.intent(("hold", "manual"), revoke=True)
+        deadline = time.monotonic() + 1
+        while self.manager._manual_hold_state is not None and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.app.processEvents()
+        self.assertIsNone(self.manager._manual_hold_state)
+        for rid in ids:
+            self.assertTrue(self._sport_payloads(rid, SPORT_CMD["StopMove"]))
+        self.assertEqual(failures, [])
+
+    def test_manual_drive_stops_both_dogs_if_the_row_closes_in(self):
+        self._start_idle_calibrated_hold()
+        ids = ["reference", "follower"]
+        self.manager.update_manual_relative_position_input(ids, 0., .2, 0.).result(1)
+        self.assertTrue(self._publish_until(lambda: bool(self._hold_commands("follower"))))
+        self._publish_pose("follower", y=.44)  # gap decreased from 1 m to 56 cm
+        deadline = time.monotonic() + .25
+        while self.manager._manual_hold_state is not None and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertIsNone(self.manager._manual_hold_state)
+        for rid in ids:
+            self.assertEqual(self._hold_commands(rid)[-1], dict(x=0., y=0., z=0.))
+            self.assertTrue(self._sport_payloads(rid, SPORT_CMD["StopMove"]))
+
+    def test_idle_dropout_does_not_accept_position_jump(self):
+        self._start_idle_calibrated_hold()
+        with patch("backend._PRECISION_TELEMETRY_TIMEOUT", .10):
+            time.sleep(.24)
+            self.assertIn("manual", self.manager._relative_position_hold_tasks)
+            self._publish_pose("reference")
+            self._publish_pose("follower", y=.3)
+            time.sleep(.14)
+            self.assertNotIn("manual", self.manager._relative_position_hold_tasks)
+            self.assertEqual(self._hold_commands("follower"), [])
 
     def test_missing_follower_pose_stops_entire_group_with_input_still_active(self):
         ids = ["reference", "follower"]

@@ -46,9 +46,11 @@ _RECIPROCAL_NEAR_YAW_RAD = math.radians(3.0)
 
 __all__ = [
     "PointCloudMap",
+    "compose_planar_pose",
     "estimate_planar_frame",
     "estimate_planar_candidates",
     "estimate_planar_preview",
+    "estimate_recent_planar_pose",
     "PlanarPosePreview",
     "go2_centers_separated",
     "localize_planar_candidates",
@@ -136,6 +138,7 @@ class PointCloudMap:
         self._voxel_counts: dict[tuple[int, int, int], int] = {}
         self._points = np.empty((0, 3), dtype=np.float64)
         self._size = 0
+        self._first_frame_size = 0
         self._dropped_points = 0
         self._cap_reached = False
         self._lock = threading.RLock()
@@ -307,7 +310,16 @@ class PointCloudMap:
         with self._lock:
             if len(frame):
                 self._insert_points(frame)
+                if self._point_keys is not None and not self._first_frame_size:
+                    self._first_frame_size = self._size
             return self.point_count
+
+    def recent_points(self) -> np.ndarray:
+        """Distinct XYZ cells first observed after the initial voxel map."""
+        with self._lock:
+            if not self._first_frame_size:
+                return np.empty((0, 3))
+            return self._points[self._first_frame_size:self._size].copy()
 
     def snapshot(self, max_points: int | None = None) -> np.ndarray:
         """Return a copy of the map, optionally sampled down to a point limit."""
@@ -397,6 +409,14 @@ def _transform_points(points: np.ndarray, pose: Sequence[float]) -> np.ndarray:
 def transform_points(points: Any, pose: Sequence[float]) -> np.ndarray:
     """Transform local-frame XYZ points by a planar (x, y, z, yaw) pose."""
     return _transform_points(_as_points(points), pose)
+
+
+def compose_planar_pose(parent, child):
+    """Map a child-frame pose through its parent into the common map."""
+    cosine, sine = math.cos(parent[3]), math.sin(parent[3])
+    return (parent[0] + cosine * child[0] - sine * child[1],
+            parent[1] + sine * child[0] + cosine * child[1],
+            parent[2] + child[2], math.remainder(parent[3] + child[3], math.tau))
 
 
 def _inverse_planar_pose(pose):
@@ -1643,12 +1663,126 @@ class PlanarPosePreview:
     reciprocal: bool = False
 
 
-def estimate_planar_preview(source_points, target_points, *, robot_centers=None) -> PlanarPosePreview:
+def _fit_recent_structure(source, target, seed):
+    """Refine XY and yaw symmetrically, so a denser map cannot dictate the fit."""
+    pose = seed
+
+    def squared_distances(pose):
+        moved = _transform_points(source, pose)
+        return ((moved[:, 0, None] - target[:, 0]) ** 2
+                + (moved[:, 1, None] - target[:, 1]) ** 2)
+
+    # A single nearest cell switches abruptly at voxel boundaries. Start with
+    # broad correspondences, then narrow the kernel to one projected cell.
+    for sigma in (.21, .12, .075):
+        for _ in range(18):
+            squared = squared_distances(pose)
+            i, j = np.where(squared < (2.5 * sigma) ** 2)
+            if len(i) < 15:
+                return None
+            weights = np.exp(-squared[i, j] / (2 * sigma**2))
+            # Normalize in both directions. The extra mass leaves weak,
+            # isolated correspondences less weight than a confident match.
+            weights *= (1 / (np.bincount(i, weights)[i] + .35)
+                        + 1 / (np.bincount(j, weights)[j] + .35))
+            weights /= weights.sum()
+            a, b = source[i, :2], target[j, :2]
+            ac, bc = weights @ a, weights @ b
+            covariance = ((a - ac) * weights[:, None]).T @ (b - bc)
+            yaw = math.atan2(covariance[0, 1] - covariance[1, 0], covariance.trace())
+            c, s = math.cos(yaw), math.sin(yaw)
+            delta = bc - np.array([[c, -s], [s, c]]) @ ac
+            updated = (float(delta[0]), float(delta[1]), 0., yaw)
+            if math.dist(updated, pose) < 1e-4:
+                break
+            pose = updated
+    # A narrow strip or one pole can yield a very low residual at many poses.
+    squared = squared_distances(pose)
+    left, right = squared.min(axis=1) < .12**2, squared.min(axis=0) < .12**2
+    for points in (source[left, :2], target[right, :2]):
+        if (len(points) < 12 or len(np.unique(np.floor(points / .20), axis=0)) < 10
+                or np.linalg.eigvalsh(np.cov(points.T))[0] < .08):
+            return None
+    return pose
+
+
+def estimate_recent_planar_pose(source_points, target_points, robot_centers):
+    """Match only additions to two accumulating Go2 voxel maps during a still capture.
+
+    Older floor returns can sweep across the scene as the odometry yaw drifts.
+    Use distinct raised XY cells away from both bodies, then independently
+    search in reverse. Reject ambiguous fits instead of picking a side.
+    """
+    import cv2
+
+    centers = _as_points(robot_centers)
+    if centers.shape != (2, 3):
+        return None
+    structures = []
+    for raw, center in zip((source_points, target_points), centers):
+        points = _as_points(raw)
+        radius = np.linalg.norm(points[:, :2] - center[:2], axis=1)
+        raised = points[(points[:, 2] >= center[2] - .15) & (radius > 1.05)]
+        if len(raised) < 30 or np.ptp(raised[:, 2]) < .15:
+            return None
+        raised[:, 2] = 0.
+        xy = voxel_downsample(raised, .075)
+        if len(xy) < 30 or np.linalg.eigvalsh(np.cov(xy[:, :2].T))[0] < .08:
+            return None
+        # Bound the pairwise distance matrix even on large live maps.
+        structures.append(_registration_sample(xy, 256))
+
+    def best(source, target, anchor):
+        seeds, _ = _registration_seeds(cv2, source[:, :2], target[:, :2], limit=8)
+        ranked = []
+        for x, y, yaw in seeds:
+            pose = _fit_recent_structure(source, target, (x, y, 0., yaw))
+            if pose is None:
+                continue
+            score = _registration_overlap(_transform_points(source, pose), target, .22)
+            ranked.append((score, pose, _transform_points(anchor[None], pose)[0]))
+        if not ranked:
+            return None
+        ranked.sort(key=lambda item: -item[0])
+        score, pose, center = ranked[0]
+        if score < .47:
+            return None
+        for alternative, other, location in ranked[1:]:
+            if score - alternative >= .06:
+                break
+            if (math.dist(center[:2], location[:2]) > .10
+                    or abs(math.remainder(pose[3] - other[3], math.tau)) > math.radians(3)):
+                return None
+        return pose
+
+    forward = best(*structures, centers[0])
+    if forward is None or not go2_centers_separated(forward, *centers):
+        return None
+    reverse = best(*structures[::-1], centers[1])
+    if reverse is None:
+        return None
+    moved = _transform_points(centers[:1], forward)
+    returned = _transform_points(moved, reverse)
+    if (math.dist(returned[0], centers[0]) > _RECIPROCAL_PROMOTION_TRANSLATION_M
+            or abs(math.remainder(forward[3] + reverse[3], math.tau)) > _RECIPROCAL_PROMOTION_YAW_RAD):
+        return None
+    # On the same floor the two sensor heights provide a local vertical datum.
+    return forward[0], forward[1], float(centers[1, 2] - centers[0, 2]), forward[3]
+
+
+def estimate_planar_preview(source_points=None, target_points=None, *, robot_centers=None,
+                            recent_points=None) -> PlanarPosePreview:
     """Like the strict estimator, but expose weak measured fits separately for marking.
 
-    No position is invented when the scans lack shared non-floor structure.
-    An odometry-frame transform is not the displacement between two bodies.
+    Pass just recent_points for unattended checks. Only interactive review
+    supplies the two full maps as a fallback when updates are inconclusive.
     """
+    if recent_points is not None and robot_centers is not None:
+        pose = estimate_recent_planar_pose(*recent_points, robot_centers)
+        if pose is not None:
+            return PlanarPosePreview((pose,), reason="recent_structure", reciprocal=True)
+    if source_points is None and target_points is None:
+        return PlanarPosePreview((), reason="insufficient_recent_structure")
     return _estimate_pair(source_points, target_points, robot_centers, review=True)
 
 

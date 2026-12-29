@@ -56,6 +56,7 @@ from precision_motion import (
 )
 
 _PRECISION_TELEMETRY_TIMEOUT = 0.75
+_IDLE_HOLD_REACQUIRE_S = 3.0
 _LIVE_CLOUD_TIMEOUT = 3.0
 _LIDAR_POSE_MAX_AGE_S = 0.5
 _GO2_LIDAR_FORWARD_OFFSET_M = 0.28945
@@ -93,8 +94,8 @@ _FORMATION_YAW_FIRST_ANGLE_RAD = math.radians(10.0)
 # stationary and the LiDAR stream is free for passive preview.
 _AUTO_CORRECTION_IDLE_S = 15.0
 _AUTO_CORRECTION_INTERVAL_S = 10.0
-_AUTO_CORRECTION_CAPTURE_S = 2.5
-_AUTO_CORRECTION_MIN_FRAMES = 4
+_AUTO_CORRECTION_CAPTURE_S = 4.5
+_AUTO_CORRECTION_MIN_FRAMES = 10
 _AUTO_CORRECTION_MIN_POINTS = 1000
 _AUTO_CORRECTION_MAX_SHIFT_M = 0.35
 _AUTO_CORRECTION_MAX_YAW_RAD = math.radians(12.0)
@@ -1045,7 +1046,7 @@ class RobotManager(QObject):
 
         ids = tuple(dict.fromkeys(robot_ids))
         state = self._manual_hold_state
-        if state is None or tuple(state["robot_ids"]) != ids:
+        if state is None or state.get("pose_gap") or tuple(state["robot_ids"]) != ids:
             return None
         leader = state["reference_id"]
         if reference_id not in (None, leader):
@@ -2055,7 +2056,7 @@ class RobotManager(QObject):
 
     def _auto_correction_allowed(self, state):
         """Whether an idle, still-calibrated hold may consume passive LiDAR data."""
-        if (self._manual_hold_state is not state or state.get("paused")
+        if (self._manual_hold_state is not state or state.get("paused") or state.get("pose_gap")
                 or state.get("formation_spec") is not None):
             return False
         control = state.get("input")
@@ -2097,24 +2098,44 @@ class RobotManager(QObject):
         accepting obstacle-avoidance drift.  Ambiguous, weak, implausibly large,
         or body-overlapping corrections are discarded.
         """
-        from lidar_mapping import PointCloudMap, estimate_planar_preview, transform_points
+        from lidar_mapping import (
+            PointCloudMap, compose_planar_pose, estimate_planar_preview, transform_points,
+        )
 
         ids = state["robot_ids"]
-        leader = state["reference_id"]
         calibration = state["calibration"]
+        # Keep the saved map origin fixed even if the operator picks another
+        # leader. A subset may not include the original calibration reference.
+        leader = calibration[0] if calibration[0] in ids else state["reference_id"]
+        leader_to_map = calibration[1][leader]
         frames = calibration[2]
         loop = asyncio.get_running_loop()
+        start_poses = dict(state["latest_poses"])
+        pending = state.pop("pending_cloud_fit", {})
+
+        def still_valid():
+            now = loop.time()
+            return (self._auto_correction_allowed(state)
+                    and self._auto_correction_poses_stable(start_poses, state["latest_poses"], ids)
+                    and all(now - state["pose_times"][rid] <= _PRECISION_TELEMETRY_TIMEOUT
+                            for rid in ids))
+
         clouds = {rid: PointCloudMap.full_resolution() for rid in ids}
         centers = {rid: None for rid in ids}
         counts = {rid: 0 for rid in ids}
-        callbacks = {}
-        attached = []
+
+        def body_shift(rid, old, new):
+            # Both transforms map the same odometry sample into the reference
+            # frame. Their translation parameters alone compare odom origins.
+            center = [centers[rid]]
+            return math.dist(transform_points(center, old)[0, :2],
+                             transform_points(center, new)[0, :2])
 
         def callback_for(rid):
             expected_frame = str(frames.get(rid, "")).strip().lower()
 
             def on_cloud(points, metadata):
-                if not self._auto_correction_allowed(state):
+                if not still_valid():
                     return
                 frame_id = str(getattr(metadata, "frame_id", "") or "").strip().lower()
                 if frame_id != expected_frame or points is None or not len(points):
@@ -2138,41 +2159,33 @@ class RobotManager(QObject):
         try:
             for rid in ids:
                 callback = callback_for(rid)
-                callbacks[rid] = callback
-                await self._attach_lidar_preview(rid, callback)
-                attached.append(rid)
-            deadline = loop.time() + _AUTO_CORRECTION_CAPTURE_S
-            while loop.time() < deadline:
-                if not self._auto_correction_allowed(state):
+                if not still_valid():
                     return
-                if all(counts[rid] >= _AUTO_CORRECTION_MIN_FRAMES
-                       and centers[rid] is not None
-                       and clouds[rid].point_count >= _AUTO_CORRECTION_MIN_POINTS
-                       for rid in ids):
-                    break
-                await asyncio.sleep(0.05)
-            complete = all(
-                counts[rid] >= _AUTO_CORRECTION_MIN_FRAMES
-                and centers[rid] is not None
-                and clouds[rid].point_count >= _AUTO_CORRECTION_MIN_POINTS
-                for rid in ids)
-            for rid in reversed(attached):
+                await self._attach_lidar_preview(rid, callback)
                 try:
-                    await self._detach_lidar_preview(rid, callbacks[rid])
-                except Exception:
-                    logger.debug("自动修正停止雷达预览失败 [%s]", rid, exc_info=True)
-            attached.clear()
-            if not complete or not self._auto_correction_allowed(state):
+                    # A pair of simultaneous voxel streams can starve the
+                    # pose callbacks on the same WebRTC transport.
+                    deadline = loop.time() + _AUTO_CORRECTION_CAPTURE_S
+                    while (counts[rid] < _AUTO_CORRECTION_MIN_FRAMES
+                           or centers[rid] is None
+                           or clouds[rid].point_count < _AUTO_CORRECTION_MIN_POINTS):
+                        if loop.time() >= deadline or not still_valid():
+                            return
+                        await asyncio.sleep(0.05)
+                finally:
+                    await self._detach_lidar_preview(rid, callback)
+            if not still_valid():
                 return
-            snapshots = {rid: clouds[rid].snapshot() for rid in ids}
+            recent = {rid: clouds[rid].recent_points() for rid in ids}
             updates = {}
+            observations = {}
             for rid in ids:
                 if rid == leader:
                     continue
                 preview = await asyncio.to_thread(
                     estimate_planar_preview,
-                    snapshots[rid], snapshots[leader],
                     robot_centers=(centers[rid], centers[leader]),
+                    recent_points=(recent[rid], recent[leader]),
                 )
                 if preview.provisional or not preview.poses:
                     logger.info(
@@ -2189,26 +2202,43 @@ class RobotManager(QObject):
                         centers[leader][:2])
                     if separation < _AUTO_CORRECTION_MIN_SEPARATION_M:
                         continue
-                    shift = math.dist(candidate[:2], previous[:2])
-                    yaw_shift = abs(math.remainder(candidate[3] - previous[3], math.tau))
+                    in_map = compose_planar_pose(leader_to_map, candidate)
+                    shift = body_shift(rid, previous, in_map)
+                    yaw_shift = abs(math.remainder(in_map[3] - previous[3], math.tau))
                     if (shift > _AUTO_CORRECTION_MAX_SHIFT_M
                             or yaw_shift > _AUTO_CORRECTION_MAX_YAW_RAD):
                         continue
-                    plausible.append(candidate)
+                    plausible.append((candidate, in_map))
                 if len(plausible) != 1:
                     logger.info(
                         "主界面相对位置自动修正跳过 reference=%s device=%s provisional=%s "
                         "candidates=%d plausible_near_calibration=%d",
                         leader, rid, preview.provisional, len(preview.poses), len(plausible))
                     return
-                pose = plausible[0]
+                pose, updates[rid] = plausible[0]
+                if preview.reason == "recent_structure":
+                    # Compare consecutive measurements in the leader's body
+                    # frame, not drifting odometry coordinates.
+                    x, y, _ = transform_points([centers[rid]], pose)[0] - centers[leader]
+                    yaw = start_poses[leader][2]
+                    c, s = math.cos(yaw), math.sin(yaw)
+                    observations[rid] = (
+                        c*x + s*y, -s*x + c*y,
+                        math.remainder(start_poses[rid][2] + pose[3] - yaw, math.tau))
                 if len(preview.poses) > 1:
                     logger.info(
                         "主界面相对位置自动修正按当前标定消歧 reference=%s device=%s "
                         "candidates=%d selected=%r",
                         leader, rid, len(preview.poses), pose)
-                updates[rid] = pose
-            if not self._auto_correction_allowed(state):
+            if not still_valid():
+                return
+            if observations and any(
+                    rid not in pending
+                    or math.dist(pending[rid][:2], obs[:2]) > .03
+                    or abs(math.remainder(pending[rid][2] - obs[2], math.tau)) > math.radians(1.5)
+                    for rid, obs in observations.items()):
+                state["pending_cloud_fit"] = observations
+                logger.info("主界面新增点云等待独立复核 reference=%s slots=%s", leader, observations)
                 return
             changes = {}
             maximum_shift = 0.0
@@ -2220,7 +2250,7 @@ class RobotManager(QObject):
                     old = calibration[1].get(rid)
                     if old is None:
                         return
-                    shift = math.dist(pose[:2], old[:2])
+                    shift = body_shift(rid, old, pose)
                     yaw_shift = abs(math.remainder(pose[3] - old[3], math.tau))
                     if (shift > _AUTO_CORRECTION_MAX_SHIFT_M
                             or yaw_shift > _AUTO_CORRECTION_MAX_YAW_RAD):
@@ -2252,12 +2282,6 @@ class RobotManager(QObject):
             raise
         except Exception:
             logger.warning("主界面相对位置自动修正失败", exc_info=True)
-        finally:
-            for rid in reversed(attached):
-                try:
-                    await self._detach_lidar_preview(rid, callbacks[rid])
-                except Exception:
-                    logger.debug("自动修正停止雷达预览失败 [%s]", rid, exc_info=True)
 
     async def _run_manual_relative_position_hold(self, state):
         from relative_position import (
@@ -2349,19 +2373,56 @@ class RobotManager(QObject):
             calibration_ok = self._manual_hold_calibration(ids) is calibration
             closed = [rid for rid, pub in pubs.items()
                       if pub.channel.readyState != "open"]
-            if not (context_ok and intent_ok and calibration_ok) or closed:
+            if not (context_ok and calibration_ok) or closed:
                 logger.warning(
                     "主界面保持控制上下文失效 reference=%s hold=%s context=%s intent=%s "
                     "calibration=%s closed=%r robots=%r",
                     leader, state["hold_id"], context_ok, intent_ok, calibration_ok,
                     closed, {rid: getattr(self._robots.get(rid), "status", None) for rid in ids})
                 raise RuntimeError(_t("相对位置保持设备连接已变化"))
+            if not intent_ok:
+                # Cancellation revokes the intent before its queued cleanup.
+                # Exit through the normal group-stop path if this tick wins.
+                return
             stale = {
                 rid: round(now - state["pose_times"][rid], 3)
                 for rid in ids
                 if now - state["pose_times"][rid] > _PRECISION_TELEMETRY_TIMEOUT
             }
-            if stale:
+            gap = state.get("pose_gap")
+            if stale or gap:
+                state.pop("pending_cloud_fit", None)
+                # Never extend a motion watchdog. Only an already stopped,
+                # untouched hold can wait for telemetry to recover.
+                if (not state["moving"] and state["input"] is None
+                        and state.get("formation_spec") is None and not state.get("paused")
+                        and now - (gap["since"] if gap else min(state["pose_times"].values()))
+                        < _IDLE_HOLD_REACQUIRE_S):
+                    if not gap:
+                        state["pose_gap"] = {
+                            "since": min(state["pose_times"].values()),
+                            "poses": dict(state["latest_poses"]),
+                        }
+                        idle_since = idle_poses = None
+                        if auto_task is not None:
+                            auto_task.cancel()
+                        self.relative_position_status.emit(
+                            state["hold_id"], _t("静止保持等待位姿恢复，暂不接受运动指令。"))
+                        continue
+                    if stale:
+                        gap.pop("first", None)
+                        continue
+                    if not self._auto_correction_poses_stable(
+                            gap["poses"], state["latest_poses"], ids):
+                        raise RuntimeError(_t("反馈中断后站位已变化，请重新校准"))
+                    first = gap.setdefault("first", dict(state["pose_times"]))
+                    if not all(state["pose_times"][rid] > first[rid] for rid in ids):
+                        continue
+                    state.pop("pose_gap")
+                    state["last_input_at"] = time.monotonic()
+                    self.relative_position_status.emit(
+                        state["hold_id"], _t("位姿已恢复，继续保持原队形。"))
+                    continue
                 logger.warning(
                     "主界面保持位姿反馈超时 reference=%s hold=%s stale_s=%r topics=%r",
                     leader, state["hold_id"], stale, state["selected_topics"])
@@ -2382,6 +2443,8 @@ class RobotManager(QObject):
             formation = state.get("formation_spec")
             formation_revision = state.get("formation_revision", 0)
             input_active = control is not None and current_monotonic - control[0] <= 0.35
+            if input_active or formation is not None:
+                state.pop("pending_cloud_fit", None)
             if formation is not None and input_active:
                 logger.info(
                     "主界面队形被手动输入取消 reference=%s mode=%s axes=%r",
@@ -2829,6 +2892,19 @@ class RobotManager(QObject):
                     leader, control[1:])
                 auto_task.cancel()
 
+            poses = map_poses(state["latest_poses"])
+            for index, first in enumerate(ids):
+                for second in ids[index + 1:]:
+                    distance = math.dist(poses[first][:2], poses[second][:2])
+                    # Preserve an already narrow row, but do not let it
+                    # contract further under a steering or feedback command.
+                    baseline = math.dist(offsets[first][:2], offsets[second][:2])
+                    minimum = min(_FORMATION_EMERGENCY_CLEARANCE_M, max(.40, baseline - .02))
+                    if distance < minimum:
+                        self._stop_manual_hold_group(state)
+                        raise RuntimeError(_t(
+                            "保持时两机间距过近（{distance:.2f} m），已停止整组移动。",
+                            distance=distance))
             recovery = [robot for robot in state["robots"] if robot.needs_recovery]
             if recovery:
                 self._stop_manual_hold_group(state)
@@ -2839,7 +2915,6 @@ class RobotManager(QObject):
             if now < recover_until:
                 continue
 
-            poses = map_poses(state["latest_poses"])
             _, lx, ly, rx = control
             linear_scale = _FORMATION_CRUISE_SPEED_MPS / max(1.0, math.hypot(lx, ly))
             drive = (ly * linear_scale, -lx * linear_scale, -rx * 0.45)
