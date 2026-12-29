@@ -330,9 +330,9 @@ class FleetControlTests(unittest.TestCase):
         with self.assertRaises(ToolError):
             self.call("straighten_pair", PAIR)
         self.start_hold()
-        for slot in (FormationSlot(0., .799, 1.), FormationSlot(0., 1., -10.1)):
+        for slot in (FormationSlot(0., .399, 1.), FormationSlot(0., 1., -10.1)):
             with patch.object(self.manager, "manual_relative_slots", return_value={"a": slot}):
-                with self.assertRaisesRegex(ToolError, "摆正"):
+                with self.assertRaisesRegex(ToolError, "摆正|仅可观测"):
                     self.call("straighten_pair", PAIR)
         with patch.object(self.manager, "_apply_manual_formation_async",
                           wraps=self.manager._apply_manual_formation_async) as apply:
@@ -340,6 +340,45 @@ class FleetControlTests(unittest.TestCase):
             self.wait_until(lambda: self.call("fleet_status", {})["last_task"]["status"] == "ok")
             apply.assert_awaited_once_with(self.manager._manual_hold_state,
                                            {"mode": "straighten", "disable_avoidance": False})
+
+    def test_measured_row_accepts_40cm_target_and_rejects_diagonal_overlap(self):
+        self.call("select_pair", PAIR)
+        self.manager.set_ground_alignment(
+            "b", {"b": (0., 0., 0., 0.), "a": (-.0376, .593, 0., math.radians(2.82))},
+            dict.fromkeys("ab", "odom"))
+        self.call("start_hold", PAIR)
+        self.wait_until(lambda: self.call("fleet_status", {})["hold"] == "ready")
+        self.assertAlmostEqual(self.call("fleet_status", {})["distance_m"], .594, places=3)
+        for x, y, yaw in ((0., .399, 0.), (0., .40, 4.), (-.1, .395, 0.)):
+            with self.assertRaises(ToolError):
+                self.call("adjust_formation", dict(**PAIR, forward_m=x, left_m=y, yaw_deg=yaw))
+        self.assertEqual(self.call("adjust_formation",
+                                   dict(**PAIR, forward_m=0., left_m=.4, yaw_deg=0.))["status"], "pending")
+        self.call("stop", {})
+
+    def test_close_side_by_side_hold_exposes_position_but_never_accepts_motion(self):
+        self.call("select_pair", PAIR)
+        self.manager.set_ground_alignment(
+            "b", {"b": (0., 0., 0., 0.), "a": (-.0376, .39, 0., math.radians(2.82))},
+            dict.fromkeys("ab", "odom"))
+        self.call("start_hold", PAIR)
+        self.wait_until(lambda: self.call("fleet_status", {}).get("slot") is not None)
+        status = self.call("fleet_status", {})
+        self.assertEqual(status["hold"], "blocked")
+        self.assertEqual(status["side"], "left")
+        self.assertAlmostEqual(status["distance_m"], .392, places=3)
+        self.assertIn("0.40", status["hold_error"])
+        with patch.object(self.manager, "_apply_manual_formation_async") as apply:
+            for name, args in (("drive_hold", DRIVE), ("adjust_formation", ADJUST), ("straighten_pair", PAIR)):
+                with self.assertRaisesRegex(ToolError, "仅可观测"):
+                    self.call(name, args)
+            apply.assert_not_called()
+        self.assertIsNone(self.control.job)
+        self.call("stop", {})
+        self.wait_until(lambda: self.manager._manual_hold_state is None)
+        for robot in self.manager.robots.values():
+            self.assertFalse(any(topic == RTC_TOPIC["WIRELESS_CONTROLLER"]
+                                 for topic, *_ in robot.conn.datachannel.pub_sub.published))
 
     def wait_until(self, condition, timeout=2.):
         deadline = time.monotonic() + timeout
@@ -418,7 +457,7 @@ class FleetControlTests(unittest.TestCase):
 
     def test_formation_bounds_and_manual_takeover(self):
         self.start_hold()
-        for delta in (dict(forward_m=.2), dict(yaw_deg=11), dict(left_m=.79)):
+        for delta in (dict(forward_m=.2), dict(yaw_deg=11), dict(left_m=.39)):
             with self.assertRaises(ToolError):
                 self.call("adjust_formation", {**ADJUST, **delta})
         self.call("adjust_formation", ADJUST)

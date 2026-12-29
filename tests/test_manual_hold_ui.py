@@ -154,6 +154,7 @@ class ManualHoldUiTests(unittest.TestCase):
             self.assertFalse(self.panel._manual_hold_check.isChecked())
 
     def test_first_layout_uses_telemetry_on_fake_transports_and_cancel_is_motionless(self):
+        self.transforms["follower"] = (-.07, .52, 0., 0.)
         self.manager.set_ground_alignment("reference", self.transforms, self.frames)
         self.panel._open_formation_layout_dialog()
         startup = self.panel._manual_hold_future
@@ -175,7 +176,7 @@ class ManualHoldUiTests(unittest.TestCase):
             return QDialog.DialogCode.Rejected
         with patch.object(FormationLayoutDialog, "exec", inspect):
             self.panel._tick_joystick()
-        self.assertEqual(requested_left, [.8])
+        self.assertEqual(requested_left, [.52])
         self.assertFalse(self.panel._manual_hold_check.isChecked())
         until = time.monotonic() + 1
         while self.manager._manual_hold_state is not None and time.monotonic() < until:

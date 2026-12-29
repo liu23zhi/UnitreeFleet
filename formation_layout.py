@@ -9,12 +9,23 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import combinations
 
 PRESET_ROW = "row"
 PRESET_COLUMN = "column"
 PRESET_GRID = "grid"
 MAX_LAYOUT_OFFSET_M = 10.0
-MIN_CENTER_CLEARANCE_M = 0.80
+DEFAULT_SPACING_M = 0.80
+MIN_CENTER_CLEARANCE_M = 0.40
+# Nominal standing dimensions from https://www.unitree.com/go2/ . A 40 cm
+# side-by-side target leaves 9 cm between the nominal 31 cm wide footprints.
+# This is a planning bound, not a measured stopping or leg-sweep distance.
+_HALF_LENGTH_M = .35
+_HALF_WIDTH_M = .155
+_SIDE_GAP_M = MIN_CENTER_CLEARANCE_M - 2 * _HALF_WIDTH_M
+_ROW_YAW_LIMIT = math.radians(15.)
+CLOSE_SPEED_MPS = .06
+CLOSE_YAW_RATE = math.radians(5.)
 
 
 @dataclass(frozen=True)
@@ -22,6 +33,69 @@ class FormationSlot:
     forward_m: float
     left_m: float
     yaw_deg: float
+
+
+def row_side(a, b, *, reserve_m=0.):
+    """Signed side of b relative to a, or zero for an unsuitable close row.
+
+    Poses are (x, y, yaw_rad) in one frame. Check both body axes so changing
+    the reference cannot turn an overlapping or diagonal pair into a valid row.
+    """
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    yaw = abs(math.remainder(b[2] - a[2], math.tau))
+    if yaw > _ROW_YAW_LIMIT:
+        return 0
+    lateral = [dy * math.cos(p[2]) - dx * math.sin(p[2]) for p in (a, b)]
+    projected = _HALF_WIDTH_M * (1 + math.cos(yaw)) + _HALF_LENGTH_M * math.sin(yaw)
+    if min(lateral) >= projected + _SIDE_GAP_M + reserve_m - 1e-9:
+        return 1
+    if max(lateral) <= -projected - _SIDE_GAP_M - reserve_m + 1e-9:
+        return -1
+    return 0
+
+
+def slot_pose(slot):
+    return slot.forward_m, slot.left_m, math.radians(slot.yaw_deg)
+
+
+def layout_clearance_ok(slots):
+    """Only a pair in the same heading may request a compact horizontal row."""
+    poses = [slot_pose(s) for s in slots.values()]
+    return all(math.dist(a[:2], b[:2]) >= DEFAULT_SPACING_M - 1e-9
+               or (len(poses) == 2 and row_side(a, b) != 0)
+               for a, b in combinations(poses, 2))
+
+
+def compact_path_ok(reference, current, target):
+    """A short direct approach may not swap sides or turn across the leader."""
+    side = row_side(reference, current)
+    return bool(side and side == row_side(reference, target))
+
+
+def compact_commands(poses, commands):
+    """Limit both robots together and check the next motion before any write.
+
+    Check the command horizon with either peer stalled, as well as both
+    moving. Reject the entire batch on a sign change or inadequate clearance.
+    """
+    a, b = poses
+    side = row_side(poses[a], poses[b])
+    if not side:
+        return None
+    scale = max(1., *(max(math.hypot(x, y) / CLOSE_SPEED_MPS, abs(w) / CLOSE_YAW_RATE)
+                       for x, y, w in commands.values()))
+    limited = {rid: tuple(v / scale for v in cmd) for rid, cmd in commands.items()}
+    if not any(any(cmd) for cmd in limited.values()):
+        return limited
+    paths = {}
+    for rid, (x, y, yaw) in poses.items():
+        vx, vy, omega = limited.get(rid, (0., 0., 0.))
+        c, s = math.cos(yaw), math.sin(yaw)
+        paths[rid] = [(x + t*(c*vx - s*vy), y + t*(s*vx + c*vy), yaw + t*omega)
+                      for t in (0., .2, .4)]
+    if any(row_side(p, q, reserve_m=.02) != side for p in paths[a] for q in paths[b]):
+        return None
+    return limited
 
 
 def _device_ids(robot_ids) -> list[str]:
@@ -162,6 +236,14 @@ def normalize_slots(robot_ids, reference_id, slots) -> dict[str, FormationSlot]:
 __all__ = [
     "MAX_LAYOUT_OFFSET_M",
     "MIN_CENTER_CLEARANCE_M",
+    "DEFAULT_SPACING_M",
+    "CLOSE_SPEED_MPS",
+    "CLOSE_YAW_RATE",
+    "compact_path_ok",
+    "compact_commands",
+    "layout_clearance_ok",
+    "row_side",
+    "slot_pose",
     "PRESET_COLUMN",
     "PRESET_GRID",
     "PRESET_ROW",

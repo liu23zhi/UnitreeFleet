@@ -153,7 +153,7 @@ class FormationAlignmentTests(unittest.TestCase):
     def test_layout_target_inside_minimum_clearance_is_rejected(self):
         layout = {
             "reference": (0.0, 0.0, 0.0),
-            "follower": (0.0, 0.5, 0.0),
+            "follower": (0.0, 0.39, 0.0),
         }
         with patch.multiple(
                 "backend",
@@ -200,7 +200,7 @@ class FormationAlignmentTests(unittest.TestCase):
         self.assertFalse(any(cmd["x"] or cmd["y"] for cmd in self._moves("follower")))
         self.assertEqual(self._moves("follower")[-1]["z"], 0)
 
-    def test_near_row_requires_outward_clearance_before_heading_alignment(self):
+    def test_near_row_requires_verified_avoidance_before_heading_alignment(self):
         follower = (-.07, -.30, math.radians(4.))
         self._hold(follower=follower)
         self.manager.start_manual_formation(self.ids, straighten=True).result(1)
@@ -208,6 +208,47 @@ class FormationAlignmentTests(unittest.TestCase):
                                          follower=follower))
         self.assertFalse(self._moves("follower"))
 
+    @patch.object(RobotManager, "avoidance_state", lambda self, rid: AvoidanceState(True, True, "verified"))
+    def test_close_row_straightens_without_lateral_commands_or_orbit(self):
+        initial = (-.038, -.407, math.radians(7.))
+        state = self._hold(follower=initial)
+        self.manager.start_manual_formation(self.ids, straighten=True).result(1)
+        self.assertTrue(self._wait_until(lambda: bool(self._moves("follower")), follower=initial))
+        turn = self._moves("follower")[-1]
+        self.assertLess(turn["z"], 0.)
+        self.assertLessEqual(abs(turn["z"]), math.radians(5.))
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "aligned",
+                                         follower=(*initial[:2], 0.)))
+        self.assertFalse(any(m["x"] or m["y"] for m in self._moves("follower")))
+
+    @patch.object(RobotManager, "avoidance_state", lambda self, rid: AvoidanceState(True, True, "verified"))
+    def test_close_row_target_40cm_stops_within_tolerance_before_boundary(self):
+        initial = (-.0376, -.407, math.radians(2.82))
+        state = self._hold(follower=initial, mcp=True)
+        layout = {"reference": (0., 0., 0.), "follower": (0., .40, 0.)}
+        self.manager.start_manual_formation(self.ids, layout=layout).result(1)
+        self.assertTrue(self._wait_until(lambda: bool(self._moves("follower")), follower=initial))
+        cmd = self._moves("follower")[-1]
+        self.assertLess(cmd["y"], 0.)
+        self.assertLessEqual(math.hypot(cmd["x"], cmd["y"]), .06 + 1e-9)
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "aligned",
+                                         follower=(0., -.554, 0.)))
+        self.assertEqual(self._moves("follower")[-1], {"x": 0., "y": 0., "z": 0.})
+
+    @patch.object(RobotManager, "avoidance_state", lambda self, rid: AvoidanceState(True, True, "verified"))
+    def test_close_manual_row_limits_both_and_stops_before_peer_closes_in(self):
+        initial = (0., -.50, 0.)
+        self._hold(follower=initial)
+        self.manager.update_manual_relative_position_input(self.ids, 0., 1., 0.).result(1)
+        self.assertTrue(self._wait_until(lambda: bool(self._moves("follower")), follower=initial))
+        for rid in self.ids:
+            self.assertAlmostEqual(self._moves(rid)[-1]["x"], .06)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.53, 0.)))
+        for rid in self.ids:
+            self.assertEqual(self._moves(rid)[-1], {"x": 0., "y": 0., "z": 0.})
+
+    @patch.object(RobotManager, "avoidance_state", lambda self, rid: AvoidanceState(True, True, "verified"))
     def test_target_tolerance_cannot_end_adjustment_short_of_clearance(self):
         start = (0., -.23, math.radians(7))
         state = self._hold(follower=start)

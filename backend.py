@@ -47,7 +47,10 @@ from unitree_webrtc_connect.util import get_nested_field
 
 from i18n import tr as _t
 from go2_avoidance import AvoidanceSession, AvoidanceState
-from formation_layout import MIN_CENTER_CLEARANCE_M as _FORMATION_MIN_CENTER_CLEARANCE_M
+from formation_layout import (
+    CLOSE_SPEED_MPS, CLOSE_YAW_RATE, DEFAULT_SPACING_M, MIN_CENTER_CLEARANCE_M,
+    FormationSlot, compact_commands, compact_path_ok, layout_clearance_ok,
+)
 from lidar_frames import LidarSourceClock
 from log_archive import LOG_DIR
 from motion_authority import MotionAuthority, MotionStatus
@@ -81,9 +84,8 @@ _FORMATION_LOG_INTERVAL_S = 1.0
 # returning locally while the robot stops producing locomotion part-way.
 _FORMATION_JOYSTICK_YAW_RATE_RAD_S = 0.45
 _FORMATION_JOYSTICK_INTERVAL_S = 0.05
-# Centre-to-centre path planning and hard runtime separation guard.  The
-# formation UI defaults to 0.8 m spacing; require the full default spacing on
-# the path and reject layouts that would put two robot centres too close.
+# Ordinary orbit planning retains its original radius. A compact pair uses
+# a same-side corridor, checked against both projected body footprints.
 _FORMATION_MAX_POSE_SKEW_S = 0.25
 _MCP_POSE_MAX_AGE_S = 0.30
 _MCP_MAX_SPEED_MPS = 0.12
@@ -1102,7 +1104,7 @@ class RobotManager(QObject):
         return (all(0 <= now - t <= age_limit for t in times)
                 and max(times) - min(times) <= _FORMATION_MAX_POSE_SKEW_S)
 
-    def _check_hold_motion(self, state):
+    def _check_hold_motion(self, state, *, compact=False):
         """Recheck the live group on its asyncio thread, including after awaits."""
         ids = state["robot_ids"]
         if (state is not self._manual_hold_state
@@ -1113,7 +1115,10 @@ class RobotManager(QObject):
             raise RuntimeError(_t("控制任务已取消或连接已变化"))
         if state.get("pose_gap") or not self._hold_feedback_fresh(state, self._loop.time()):
             raise RuntimeError(_t("队形位姿过期或不同步，已停止整组移动。"))
-        if state.get("mcp_control"):
+        if state.get("mcp_control") or compact:
+            if compact and any(self._loop.time() - t > _MCP_POSE_MAX_AGE_S
+                               for t in state["pose_times"].values()):
+                raise RuntimeError(_t("队形位姿过期或不同步，已停止整组移动。"))
             for rid in ids:
                 avoidance = self.avoidance_state(rid)
                 if avoidance.status != "verified" or avoidance.actual is not True:
@@ -1123,7 +1128,6 @@ class RobotManager(QObject):
 
     def manual_relative_slots(self, robot_ids, reference_id=None):
         """Current slots in the active manual hold's reference body frame."""
-        from formation_layout import FormationSlot
         from relative_position import estimate_ground_pose
 
         ids = tuple(dict.fromkeys(robot_ids))
@@ -2175,6 +2179,13 @@ class RobotManager(QObject):
         control = state.get("input")
         if control is not None and time.monotonic() - control[0] <= 0.35:
             return False
+        if len(state["robot_ids"]) == 2:
+            # At short range, do not turn a background map correction into
+            # a new lateral error on the next joystick sample.
+            slots = self.manual_relative_slots(state["robot_ids"])
+            if not slots or any(math.hypot(s.forward_m, s.left_m) < DEFAULT_SPACING_M
+                                for rid, s in slots.items() if rid != state["reference_id"]):
+                return False
         return (
             self.motion_context_current(state["motion_tickets"])
             and self._manual_hold_calibration(state["robot_ids"]) is state["calibration"]
@@ -2473,6 +2484,7 @@ class RobotManager(QObject):
         formation_deadline = 0.0
         formation_progress_at = 0.0
         formation_start_poses = {}
+        compact_layout = False
         formation_clearance_recovering = False
         formation_waiting = False
         formation_started_at = 0.0
@@ -2624,12 +2636,11 @@ class RobotManager(QObject):
                             for rid, value in formation.get("slots", {}).items()
                             if rid != leader
                         }
+                    positions = {leader: FormationSlot(0., 0., 0.)}
+                    positions.update({rid: FormationSlot(x, y, math.degrees(yaw))
+                                      for rid, (x, y, yaw) in active_formation_slots.items()})
                     if not straighten:
-                        positions = {leader: (0., 0.), **active_formation_slots}
-                        too_close = [(a, b) for i, a in enumerate(ids) for b in ids[i + 1:]
-                                     if math.dist(positions[a][:2], positions[b][:2])
-                                     < _FORMATION_MIN_CENTER_CLEARANCE_M]
-                        if too_close:
+                        if not layout_clearance_ok(positions):
                             self._stop_manual_hold_group(state)
                             await set_formation_avoidance(False)
                             state["formation_spec"] = None
@@ -2639,21 +2650,21 @@ class RobotManager(QObject):
                             active_formation_revision = None
                             active_formation_slots = {}
                             formation_waiting = False
-                            logger.warning(
-                                "主界面队形目标间距过近 reference=%s minimum_m=%.2f pairs=%r",
-                                leader, _FORMATION_MIN_CENTER_CLEARANCE_M, too_close)
+                            logger.warning("主界面队形目标间距或方向不合适 reference=%s", leader)
                             self.relative_position_status.emit(
                                 state["hold_id"],
-                                _t("队形目标间距过近（至少 {minimum:.2f} m），未开始调整。",
-                                   minimum=_FORMATION_MIN_CENTER_CLEARANCE_M))
+                                _t("目标间距或朝向不合适。仅两台同向并排时中心距最小 0.40 m，其他队形至少 0.80 m，请增大间距或调整朝向。"))
                             continue
-                    if remote and formation.get("disable_avoidance"):
+                    compact_layout = len(ids) == 2 and any(
+                        min(math.dist(poses_now[rid][:2], reference_now[:2]), math.hypot(x, y))
+                        < DEFAULT_SPACING_M for rid, (x, y, _) in active_formation_slots.items())
+                    if (remote or compact_layout) and formation.get("disable_avoidance"):
                         raise RuntimeError(_t("MCP 移动要求所有设备的避障均已确认开启。"))
                     await set_formation_avoidance(bool(formation.get("disable_avoidance")))
                     if (state.get("formation_revision") != formation_revision
                             or state.get("formation_spec") is not formation or state.get("input")):
                         continue
-                    self._check_hold_motion(state)
+                    self._check_hold_motion(state, compact=compact_layout)
                     current_monotonic = time.monotonic()
                     now = loop.time()
                     active_formation_revision = formation_revision
@@ -2738,11 +2749,16 @@ class RobotManager(QObject):
                         (slot[0], slot[1], 0.0, slot[2]))
                     for rid, slot in active_formation_slots.items()
                 }
-                if straighten and (closest_pair[2] < _FORMATION_MIN_CENTER_CLEARANCE_M
+                if compact_layout:
+                    self._check_hold_motion(state, compact=True)
+                    if not all(compact_path_ok(reference_pose, poses[rid], target)
+                               for rid, target in targets.items()):
+                        raise RuntimeError(_t("近距横排间距、朝向或所在侧不符，已停止整组移动。"))
+                if straighten and ((not compact_layout and closest_pair[2] < DEFAULT_SPACING_M)
                                    or any(math.dist(poses[r][:2], formation_start_poses[r][:2])
                                           > _FORMATION_ALIGN_POSITION_TOLERANCE_M for r in ids)):
                     raise RuntimeError(_t("摆正时设备间距不足或发生平移，已停止整组移动。"))
-                if remote and (closest_pair[2] < _FORMATION_EMERGENCY_CLEARANCE_M
+                if remote and ((not compact_layout and closest_pair[2] < _FORMATION_EMERGENCY_CLEARANCE_M)
                                or any(math.dist(poses[r][:2], formation_start_poses[r][:2])
                                       > (_FORMATION_ALIGN_POSITION_TOLERANCE_M if r == leader
                                          else _MCP_MAX_ADJUSTMENT_M) for r in ids)):
@@ -2751,10 +2767,10 @@ class RobotManager(QObject):
                     # A heading-only request must never enter the orbit planner
                     # or convert odometry drift into translational drive.
                     targets = {rid: (*poses[rid][:2], reference_pose[2]) for rid in targets}
-                routes = targets if straighten else {
+                routes = targets if straighten or compact_layout else {
                     rid: formation_safe_target(
                         poses[rid], reference_pose, active_formation_slots[rid], target,
-                        clearance_m=_FORMATION_MIN_CENTER_CLEARANCE_M,
+                        clearance_m=DEFAULT_SPACING_M,
                         margin_m=_FORMATION_ORBIT_CLEARANCE_MARGIN_M,
                         angle_step_rad=_FORMATION_ORBIT_STEP_RAD)
                     for rid, target in targets.items()
@@ -2763,7 +2779,7 @@ class RobotManager(QObject):
                 for index, first in enumerate(ids):
                     for second in ids[index + 1:]:
                         distance = math.dist(poses[first][:2], poses[second][:2])
-                        if distance < _FORMATION_EMERGENCY_CLEARANCE_M:
+                        if not compact_layout and distance < _FORMATION_EMERGENCY_CLEARANCE_M:
                             close_pairs.append((first, second, distance))
                 if close_pairs:
                     recovery_ok = True
@@ -2835,8 +2851,11 @@ class RobotManager(QObject):
                         maximum_yaw,
                         abs(math.remainder(target[2] - poses[rid][2], math.tau)),
                     )
+                opening_row = (compact_layout and closest_pair[2] < DEFAULT_SPACING_M
+                               and not straighten and all(math.hypot(x, y) >= DEFAULT_SPACING_M
+                                                         for x, y, _ in active_formation_slots.values()))
                 if (maximum_distance <= _FORMATION_ALIGN_POSITION_TOLERANCE_M
-                        and closest_pair[2] >= _FORMATION_MIN_CENTER_CLEARANCE_M
+                        and not opening_row and (compact_layout or closest_pair[2] >= DEFAULT_SPACING_M)
                         and maximum_yaw <= _FORMATION_ALIGN_YAW_TOLERANCE_RAD):
                     self._stop_manual_hold_group(state)
                     await set_formation_avoidance(False)
@@ -2844,7 +2863,8 @@ class RobotManager(QObject):
                         leader: (poses[leader][0], poses[leader][1], 0.0, poses[leader][2])
                     }
                     offsets.update({
-                        rid: (target[0], target[1], 0.0, target[2])
+                        rid: (*poses[rid][:2], 0.0, poses[rid][2]) if compact_layout
+                        else (target[0], target[1], 0.0, target[2])
                         for rid, target in targets.items()
                     })
                     radius = max(
@@ -2920,19 +2940,32 @@ class RobotManager(QObject):
                 commands = {}
                 for rid, target in routes.items():
                     direct_target = math.dist(target[:2], targets[rid][:2]) <= 0.005
+                    if opening_row:
+                        # Aim beyond the ordinary radius so tolerance cannot
+                        # leave a widening pair just inside the boundary.
+                        target = formation_safe_target(
+                            poses[rid], reference_pose, active_formation_slots[rid], target,
+                            clearance_m=DEFAULT_SPACING_M, margin_m=_FORMATION_ORBIT_CLEARANCE_MARGIN_M,
+                            angle_step_rad=_FORMATION_ORBIT_STEP_RAD)
+                        direct_target = False
+                    # While closing a row, reduce residual yaw early and
+                    # taper the approach before reaching the clearance guard.
+                    approach = compact_layout and not straighten
                     commands[rid] = formation_velocity(
                         poses[rid], target,
                         position_tolerance=(_FORMATION_ALIGN_POSITION_TOLERANCE_M
                                             if direct_target else _FORMATION_WAYPOINT_TOLERANCE_M),
-                        yaw_tolerance=_FORMATION_ALIGN_YAW_TOLERANCE_RAD,
-                        max_speed=_MCP_MAX_SPEED_MPS if remote else _FORMATION_ALIGN_SPEED_MPS,
-                        min_speed=_FORMATION_ALIGN_MIN_SPEED_MPS,
-                        max_yaw_rate=_MCP_MAX_YAW_RATE if remote else _FORMATION_ALIGN_YAW_RATE_RAD_S,
+                        yaw_tolerance=math.radians(1.) if approach else _FORMATION_ALIGN_YAW_TOLERANCE_RAD,
+                        max_speed=(CLOSE_SPEED_MPS if compact_layout else
+                                   _MCP_MAX_SPEED_MPS if remote else _FORMATION_ALIGN_SPEED_MPS),
+                        min_speed=0. if compact_layout else _FORMATION_ALIGN_MIN_SPEED_MPS,
+                        max_yaw_rate=(CLOSE_YAW_RATE if compact_layout else
+                                      _MCP_MAX_YAW_RATE if remote else _FORMATION_ALIGN_YAW_RATE_RAD_S),
                     )
                     final_distance = math.dist(poses[rid][:2], targets[rid][:2])
                     final_yaw_error = abs(math.remainder(
                         targets[rid][2] - poses[rid][2], math.tau))
-                    if math.dist(poses[rid][:2], reference_pose[:2]) < _FORMATION_MIN_CENTER_CLEARANCE_M:
+                    if opening_row or (not compact_layout and math.dist(poses[rid][:2], reference_pose[:2]) < DEFAULT_SPACING_M):
                         # A narrow row must open up before the legs sweep during a turn.
                         commands[rid] = (*commands[rid][:2], 0.)
                     elif (final_distance <= _FORMATION_YAW_FIRST_DISTANCE_M
@@ -2954,7 +2987,11 @@ class RobotManager(QObject):
                         formation_deadline - now,
                         tuple(round(float(value), 3) for value in reference_pose),
                         formation_state_summary(poses, targets, commands, routes))
-                self._check_hold_motion(state)
+                if compact_layout:
+                    commands = compact_commands(poses, commands)
+                    if commands is None:
+                        raise RuntimeError(_t("近距横排预计净空不足，已停止整组移动。"))
+                self._check_hold_motion(state, compact=compact_layout)
                 state["moving"] = True
                 formation_commands = dict(commands)
                 for rid, command in commands.items():
@@ -3028,16 +3065,21 @@ class RobotManager(QObject):
                 auto_task.cancel()
 
             poses = map_poses(state["latest_poses"])
+            compact_drive = False
             for index, first in enumerate(ids):
                 for second in ids[index + 1:]:
                     distance = math.dist(poses[first][:2], poses[second][:2])
                     # Preserve an already narrow row, but do not let it
                     # contract further under a steering or feedback command.
                     baseline = math.dist(offsets[first][:2], offsets[second][:2])
-                    minimum = min(_FORMATION_EMERGENCY_CLEARANCE_M, max(.40, baseline - .02))
-                    if remote:
+                    minimum = min(_FORMATION_EMERGENCY_CLEARANCE_M, max(MIN_CENTER_CLEARANCE_M, baseline - .02))
+                    if len(ids) == 2 and min(baseline, distance) < DEFAULT_SPACING_M:
+                        compact_drive = True
+                        self._check_hold_motion(state, compact=True)
+                        minimum = max(MIN_CENTER_CLEARANCE_M, min(baseline, DEFAULT_SPACING_M) - .02)
+                    elif remote:
                         minimum = max(_FORMATION_EMERGENCY_CLEARANCE_M,
-                                      min(baseline, _FORMATION_MIN_CENTER_CLEARANCE_M) - .02)
+                                      min(baseline, DEFAULT_SPACING_M) - .02)
                     if distance < minimum:
                         self._stop_manual_hold_group(state)
                         raise RuntimeError(_t(
@@ -3064,7 +3106,7 @@ class RobotManager(QObject):
                        for rid in ids if rid != leader}
             position_error = max(math.dist(poses[rid][:2], target[:2])
                                  for rid, target in targets.items())
-            if remote and (position_error > _MCP_MAX_ADJUSTMENT_M or any(
+            if (remote or compact_drive) and (position_error > _MCP_MAX_ADJUSTMENT_M or any(
                     abs(math.remainder(target[2] - poses[rid][2], math.tau)) > math.radians(15.)
                     for rid, target in targets.items())):
                 raise RuntimeError(_t("实时站位已变化，目标超出 MCP 调整范围。"))
@@ -3075,8 +3117,7 @@ class RobotManager(QObject):
                 logger.info("主界面保持相对位置调整速度 reference=%s position_error_m=%.3f pace=%.2f",
                             leader, position_error, pace)
             drive = tuple(component * pace / scale for component in drive)
-            self._check_hold_motion(state)
-            state["moving"] = True
+            commands = {}
             for rid in ids:
                 command = drive
                 if rid != leader:
@@ -3086,6 +3127,15 @@ class RobotManager(QObject):
                     vx, vy, omega = command
                     factor = max(1., math.hypot(vx, vy) / _MCP_MAX_SPEED_MPS)
                     command = (vx / factor, vy / factor, max(-_MCP_MAX_YAW_RATE, min(omega, _MCP_MAX_YAW_RATE)))
+                commands[rid] = command
+            if compact_drive:
+                commands = compact_commands(poses, commands)
+                if commands is None or not all(compact_path_ok(poses[leader], poses[rid], target)
+                                               for rid, target in targets.items()):
+                    raise RuntimeError(_t("近距横排预计净空不足，已停止整组移动。"))
+            self._check_hold_motion(state, compact=compact_drive)
+            state["moving"] = True
+            for rid, command in commands.items():
                 payload = self._formation_joystick_payload(command)
                 if not self._motion.dispatch(self._group_dispatch_set(state["motion_tickets"]), self._motion_conn, lambda:
                         pubs[rid].publish_without_callback(

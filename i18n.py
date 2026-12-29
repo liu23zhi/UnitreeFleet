@@ -413,10 +413,12 @@ _EN: dict[str, str] = {
     "当前站位不可用或已变化，请等待位姿稳定后重新打开队形排布。":
         "Positions have changed or are unavailable. Reopen the layout when feedback is stable.",
     "请先停止当前移动或队形调整。": "Stop the current movement or formation adjustment first.",
-    "各目标位置之间的中心间距至少为 0.80 m。": "All target centres must be at least 0.80 m apart.",
-    "正数表示基准前方或左方。横排和纵列按当前站位分配，参考设备固定在原点。各目标中心间距至少 0.80 m，调整时不会自动关闭避障。请核对目标和沿途空间，可用「停止移动」或取消保持来中断。":
-        "Positive values point forward or left. Rows and columns use current positions around a fixed reference. "
-        "Targets must be at least 0.80 m apart. Obstacle avoidance stays unchanged. Check the targets and route. "
+    "目标间距或朝向不合适。仅两台同向并排时中心距最小 0.40 m，其他队形至少 0.80 m，请增大间距或调整朝向。":
+        "Check the spacing and headings. Only two robots side by side facing the same way can use 0.40 m centre spacing. Other layouts require 0.80 m.",
+    "正数表示基准前方或左方。双机横排默认沿用当前横向间距，仅两台同向并排时中心距最小 0.40 m，其他队形至少 0.80 m。调整时不会自动关闭避障。请核对目标和沿途空间，可用「停止移动」或取消保持来中断。":
+        "Positive values point forward or left. A pair keeps its current lateral spacing by default. "
+        "Minimum centre spacing is 0.40 m for a parallel pair side by side and 0.80 m otherwise. "
+        "Obstacle avoidance stays unchanged. Check the targets and route. "
         "Use Stop movement or cancel the hold to interrupt.",
     "将保持当前相对站位，把所有设备朝向对齐到基准设备。\n若尚未校准，会先打开点云校准；确认校准后自动继续。\n调整期间不会自动关闭避障。请确认设备与目标路线周围没有障碍。\n机器人会以低速自动移动，确定继续吗？":
         "Match headings to the reference without translating.\nIf needed, calibration opens first. Alignment resumes after confirmation.\n"
@@ -426,8 +428,8 @@ _EN: dict[str, str] = {
     "请在本机确认设备已恢复站立后重新启动保持。": "Confirm standing locally, then restart the hold.",
     "实时站位已变化，目标超出 MCP 调整范围。": "Updated positions exceed the MCP adjustment limits.",
     "摆正时设备间距不足或发生平移，已停止整组移动。": "Insufficient clearance or translation during heading alignment. Group movement stopped.",
-    "队形目标间距过近（至少 {minimum:.2f} m），未开始调整。":
-        "Targets must be at least {minimum:.2f} m apart. Adjustment did not start.",
+    "近距横排间距、朝向或所在侧不符，已停止整组移动。": "Spacing, headings or sides changed. Group movement stopped.",
+    "近距横排预计净空不足，已停止整组移动。": "Insufficient predicted clearance. Group movement stopped.",
     "点云校准": "Calibrate point clouds",
     "已校准": "Calibrated",
     "请先校准当前选中的所有 Go2": "Calibrate all selected Go2 robots first.",

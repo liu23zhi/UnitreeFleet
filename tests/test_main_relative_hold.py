@@ -429,8 +429,9 @@ class MainRelativeHoldTests(unittest.TestCase):
 
     def test_reference_slows_for_a_lagging_follower_and_resumes_when_it_catches_up(self):
         ids = ["reference", "follower"]
+        # Test the normal cruise curve outside the compact row speed limit.
         self.manager.set_ground_alignment(
-            "reference", {"reference": (0, 0, 0, 0), "follower": (0, 0.5, 0, 0)},
+            "reference", {"reference": (0, 0, 0, 0), "follower": (0, 0.9, 0, 0)},
             dict.fromkeys(ids, "odom"))
         startup = self.manager.start_manual_relative_position_hold(ids)
         self._wait_for_subscriptions()

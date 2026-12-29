@@ -1,3 +1,4 @@
+import math
 import unittest
 
 from formation_layout import (
@@ -5,12 +6,41 @@ from formation_layout import (
     PRESET_GRID,
     PRESET_ROW,
     FormationSlot,
+    compact_commands,
+    compact_path_ok,
+    layout_clearance_ok,
     normalize_slots,
     preset_slots,
 )
 
 
 class FormationLayoutTests(unittest.TestCase):
+    def test_close_rows_check_both_footprints_not_just_radial_distance(self):
+        origin = FormationSlot(0., 0., 0.)
+        for x, y, yaw, ok in (
+                (0., .40, 0., True), (0., -.40, 0., True), (0., .399, 0., False),
+                (.4, 0., 0., False), (.28, .29, 0., False), (.80, 0., 0., True),
+                (0., .40, 4., False), (0., .44, 4., True), (0., .45, 10., False),
+                (0., .70, 16., False), (0., .55, 180., False), (-.038, .593, 2.82, True)):
+            with self.subTest(x=x, y=y, yaw=yaw):
+                pair = [origin, FormationSlot(x, y, yaw)]
+                for a, b in (pair, pair[::-1]):
+                    self.assertEqual(layout_clearance_ok({"a": a, "b": b}), ok)
+        self.assertFalse(layout_clearance_ok({"a": origin, "b": FormationSlot(0., .5, 0.),
+                                             "c": FormationSlot(0., -.5, 0.)}))
+
+    def test_close_paths_cannot_swap_sides_or_depend_on_a_moving_peer(self):
+        ref = (0., 0., 0.)
+        left = (0., .594, math.radians(2.82))
+        self.assertTrue(compact_path_ok(ref, left, (0., .4, 0.)))
+        self.assertFalse(compact_path_ok(ref, left, (0., -.4, 0.)))
+        self.assertFalse(compact_path_ok(ref, left, (.8, 0., 0.)))
+        command = {"a": (0., .12, 0.), "b": (0., .12, 0.)}
+        self.assertIsNone(compact_commands({"a": ref, "b": (0., .43, 0.)}, command))
+        limited = compact_commands({"a": ref, "b": left}, command)
+        self.assertEqual(limited["a"], limited["b"])
+        self.assertAlmostEqual(limited["a"][1], .06)
+
     def test_row_preset_keeps_reference_fixed_and_orders_sides(self):
         slots = preset_slots(["reference", "right", "far_right"], "reference",
                              PRESET_ROW, 0.8)

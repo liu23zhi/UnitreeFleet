@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import logging
 import math
-from itertools import combinations
 
 from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QPainter, QPen
@@ -13,12 +12,14 @@ from PyQt6.QtWidgets import (
 )
 
 from formation_layout import (
+    DEFAULT_SPACING_M,
     MAX_LAYOUT_OFFSET_M,
     MIN_CENTER_CLEARANCE_M,
     PRESET_COLUMN,
     PRESET_GRID,
     PRESET_ROW,
     FormationSlot,
+    layout_clearance_ok,
     normalize_slots,
     preset_slots,
 )
@@ -209,24 +210,30 @@ class FormationLayoutDialog(QDialog):
         self._preset_combo = QComboBox()
         for value, label in _PRESET_LABELS:
             self._preset_combo.addItem(tr(label), value)
+        self._row_spacing = DEFAULT_SPACING_M
         if self._starting_slots and len(self._ids) == 2:
             other = next(slot for rid, slot in self._starting_slots.items() if rid != reference_id)
             if abs(other.forward_m) > abs(other.left_m):
                 self._preset_combo.setCurrentIndex(self._preset_combo.findData(PRESET_COLUMN))
+            else:
+                # Round outward to the editor's centimetre precision.
+                self._row_spacing = max(MIN_CENTER_CLEARANCE_M,
+                                        math.ceil(abs(other.left_m) * 100 - 1e-9) / 100)
         self._preset_combo.currentIndexChanged.connect(self._sync_preset_controls)
         controls.addWidget(self._preset_combo)
         controls.addWidget(QLabel(tr("间距")))
         self._spacing_spin = QDoubleSpinBox()
-        self._spacing_spin.setRange(MIN_CENTER_CLEARANCE_M, 3.00)
+        self._spacing_spin.setRange(MIN_CENTER_CLEARANCE_M, max(3.00, self._row_spacing))
         self._spacing_spin.setDecimals(2)
-        self._spacing_spin.setSingleStep(0.10)
-        self._spacing_spin.setValue(MIN_CENTER_CLEARANCE_M)
+        self._spacing_spin.setSingleStep(0.05)
+        self._spacing_spin.setValue(self._row_spacing)
         self._spacing_spin.setSuffix(" m")
         controls.addWidget(self._spacing_spin)
         self._columns_spin = QSpinBox()
         self._columns_spin.setRange(1, max(1, len(self._ids)))
         self._columns_spin.setValue(min(2, max(1, len(self._ids))))
         self._columns_spin.setSuffix(tr(" 列"))
+        self._columns_spin.valueChanged.connect(self._sync_preset_controls)
         controls.addWidget(self._columns_spin)
         self._preset_btn = QPushButton(tr("应用预设"))
         self._preset_btn.clicked.connect(self._apply_preset)
@@ -269,8 +276,8 @@ class FormationLayoutDialog(QDialog):
         root.addLayout(grid)
 
         note = QLabel(tr(
-            "正数表示基准前方或左方。横排和纵列按当前站位分配，参考设备固定在原点。"
-            "各目标中心间距至少 0.80 m，调整时不会自动关闭避障。"
+            "正数表示基准前方或左方。双机横排默认沿用当前横向间距，"
+            "仅两台同向并排时中心距最小 0.40 m，其他队形至少 0.80 m。调整时不会自动关闭避障。"
             "请核对目标和沿途空间，可用「停止移动」或取消保持来中断。"
         ))
         note.setWordWrap(True)
@@ -295,9 +302,18 @@ class FormationLayoutDialog(QDialog):
         self._apply_preset()
 
     def _sync_preset_controls(self, *_args):
-        is_grid = self._preset_combo.currentData() == PRESET_GRID
+        preset = self._preset_combo.currentData()
+        is_grid = preset == PRESET_GRID
         self._columns_spin.setEnabled(is_grid)
         self._columns_spin.setVisible(is_grid)
+        single_row = len(self._ids) == 2 and (
+            preset == PRESET_ROW or (is_grid and self._columns_spin.value() == 2))
+        if single_row and self._spacing_spin.minimum() != MIN_CENTER_CLEARANCE_M:
+            self._spacing_spin.setMinimum(MIN_CENTER_CLEARANCE_M)
+            self._spacing_spin.setValue(self._row_spacing)
+        elif not single_row and self._spacing_spin.minimum() != DEFAULT_SPACING_M:
+            self._row_spacing = self._spacing_spin.value()
+            self._spacing_spin.setMinimum(DEFAULT_SPACING_M)
 
     def _apply_preset(self):
         slots = preset_slots(
@@ -345,9 +361,9 @@ class FormationLayoutDialog(QDialog):
         try:
             slots = normalize_slots(
                 self._ids, self._reference_id, self._current_slots())
-            if any(math.hypot(a.forward_m - b.forward_m, a.left_m - b.left_m)
-                   < MIN_CENTER_CLEARANCE_M - 1e-9 for a, b in combinations(slots.values(), 2)):
-                raise ValueError(tr("各目标位置之间的中心间距至少为 0.80 m。"))
+            if not layout_clearance_ok(slots):
+                raise ValueError(tr("目标间距或朝向不合适。仅两台同向并排时中心距最小 0.40 m，"
+                                    "其他队形至少 0.80 m，请增大间距或调整朝向。"))
         except ValueError as exc:
             logger.warning(
                 "队形对话框参数校验失败 error=%s reference=%s raw_slots=%r",

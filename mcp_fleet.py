@@ -13,7 +13,6 @@ from backend import (
     _AUTO_CORRECTION_MIN_POINTS,
     _AUTO_CORRECTION_MIN_SEPARATION_M,
     _FORMATION_CRUISE_SPEED_MPS,
-    _FORMATION_MIN_CENTER_CLEARANCE_M,
     _LIDAR_POSE_MAX_AGE_S,
     ROBOT_TYPE_G1,
     ROBOT_TYPE_GO2,
@@ -22,7 +21,8 @@ from backend import (
     STATUS_ERROR,
 )
 from fleet_mcp import ToolError, validate
-from formation_layout import FormationSlot
+from formation_layout import (DEFAULT_SPACING_M, MIN_CENTER_CLEARANCE_M, FormationSlot,
+                              compact_path_ok, row_side, slot_pose)
 from i18n import tr
 from lidar_mapping import PointCloudMap, estimate_planar_preview, transform_points
 from relative_position import estimate_ground_pose
@@ -38,6 +38,15 @@ def _relative_slot(anchor, heading, center, yaw):
 def _slot_details(slot):
     return dict(slot=asdict(slot), distance_m=math.hypot(slot.forward_m, slot.left_m),
                 side="left" if slot.left_m > .03 else "right" if slot.left_m < -.03 else "center")
+
+
+def _clearance_error(slot):
+    if slot is not None:
+        distance = math.hypot(slot.forward_m, slot.left_m)
+        if distance < DEFAULT_SPACING_M and not row_side((0., 0., 0.), slot_pose(slot), reserve_m=.02):
+            return (f"当前中心距 {distance:.3f} m。双机同向横排目标下限 {MIN_CENTER_CLEARANCE_M:.2f} m，"
+                    "当前侧向净空或转向余量不足，仅可观测。请分开两机并重新校准。")
+    return ""
 
 
 def _avoiding(manager, ids):
@@ -365,7 +374,7 @@ class FleetControl:
         if self.job:
             activity = {"drive_hold": "driving", "start_hold": "starting"}
             return activity.get(self.last_task["name"], "adjusting"), state, slot
-        if (self._local_active() or state.get("formation_spec") or state.get("paused")
+        if (_clearance_error(slot) or self._local_active() or state.get("formation_spec") or state.get("paused")
                 or state.get("input") or state.get("moving") or not _avoiding(self.manager, ids)
                 or any(r.needs_recovery for r in state["robots"])
                 or any(pub.channel.readyState != "open" for pub in state["pubs"].values())
@@ -397,6 +406,8 @@ class FleetControl:
             status.update(reference_id=ref, follower_id=follower, slot=None)
             if slot is not None:
                 status.update(_slot_details(slot))
+                if reason := _clearance_error(slot):
+                    status["hold_error"] = reason
             if state and state.get("mcp_control") and set(state["robot_ids"]) == set(self.pair):
                 times = dict(state["pose_times"])
                 now = manager._loop.time()
@@ -508,6 +519,8 @@ class FleetControl:
         if not _avoiding(manager, ids):
             raise ToolError("请先确认两机避障已开启，并刷新避障状态")
         mode, state, current = self._hold(ids)
+        if reason := _clearance_error(current):
+            raise ToolError(reason)
         if mode != "ready":
             raise ToolError("需要空闲且就绪的 MCP 保持")
         if name == "drive_hold":
@@ -518,15 +531,17 @@ class FleetControl:
             deadline = time.monotonic() + args["duration_ms"] / 1000
             return self._watch(name, manager._submit(_drive(manager, state, axes, deadline)))
         if name == "straighten_pair":
-            if (math.hypot(current.forward_m, current.left_m) < _FORMATION_MIN_CENTER_CLEARANCE_M
-                    or abs(current.yaw_deg) > 10):
-                raise ToolError("摆正要求当前中心间距至少 80 cm，偏航差不超过 10°")
+            if abs(current.yaw_deg) > 10:
+                raise ToolError("摆正要求偏航差不超过 10°")
             spec = dict(mode="straighten", disable_avoidance=False)
         else:
             x, y, yaw = args["forward_m"], args["left_m"], args["yaw_deg"]
             shift, angle = _slot_difference(FormationSlot(x, y, yaw), current)
-            if math.hypot(x, y) < _FORMATION_MIN_CENTER_CLEARANCE_M or shift > .20 + 1e-9 or angle > 10:
-                raise ToolError("调整上限 20 cm、10°，且目标间距至少 80 cm")
+            if shift > .20 + 1e-9 or angle > 10:
+                raise ToolError("调整上限 20 cm、10°")
+            if (min(math.hypot(x, y), math.hypot(current.forward_m, current.left_m)) < DEFAULT_SPACING_M
+                    and not compact_path_ok((0., 0., 0.), slot_pose(current), (x, y, math.radians(yaw)))):
+                raise ToolError("近距只允许同侧横排调整，目标侧距至少 40 cm，偏航时需增加间距")
             spec = dict(mode="layout", slots={ref: (0., 0., 0.), follower: (x, y, yaw)},
                         disable_avoidance=False)
         # Bind to this exact hold. start_manual_formation would start a new hold
