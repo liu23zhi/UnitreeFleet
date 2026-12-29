@@ -333,13 +333,17 @@ class MainRelativeHoldTests(unittest.TestCase):
         default_speed, _ = drive_at_positions(0, 0, throttle=0.6)
         normal, aligned_follower = drive_at_positions(0, 0)
         cruise, catching_up = drive_at_positions(0.09, 0)
-        slower, correction = drive_at_positions(0.21, 0)
-        paused, catch_up = drive_at_positions(0.35, 0)
-        resumed, _ = drive_at_positions(0.35, 0.35)
+        # Normal front-back following lag (up to 0.18 m) must keep the user's
+        # selected speed instead of pulsing between slow and full speed.
+        front_back_lag, _ = drive_at_positions(0.15, 0)
+        slower, correction = drive_at_positions(0.30, 0)
+        paused, catch_up = drive_at_positions(0.45, 0)
+        resumed, _ = drive_at_positions(0.45, 0.45)
         self.assertAlmostEqual(default_speed, 0.36)
         self.assertAlmostEqual(normal, 0.60)
         self.assertAlmostEqual(aligned_follower, normal)
         self.assertAlmostEqual(cruise, normal)
+        self.assertAlmostEqual(front_back_lag, normal)
         # The virtual joystick saturates at full stick; a lagging follower
         # catches up because the leader is slowed, not by exceeding full stick.
         self.assertGreaterEqual(catching_up, cruise)

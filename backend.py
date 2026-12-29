@@ -59,8 +59,11 @@ _PRECISION_TELEMETRY_TIMEOUT = 0.75
 _LIVE_CLOUD_TIMEOUT = 3.0
 _LIDAR_POSE_MAX_AGE_S = 0.5
 _GO2_LIDAR_FORWARD_OFFSET_M = 0.28945
-_FORMATION_SLOWDOWN_ERROR_M = 0.10
-_FORMATION_PAUSE_ERROR_M = 0.30
+# A front-back queue normally trails by roughly 0.10-0.18 m while accelerating
+# and turning.  Throttling from 0.10 m made the whole formation pulse between
+# slow and full speed during manual driving.  Reserve pacing for real distortion.
+_FORMATION_SLOWDOWN_ERROR_M = 0.18
+_FORMATION_PAUSE_ERROR_M = 0.45
 _FORMATION_CRUISE_SPEED_MPS = 0.60
 _FORMATION_MAX_SPEED_MPS = 0.75
 _FORMATION_ALIGN_POSITION_TOLERANCE_M = 0.05
