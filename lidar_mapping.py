@@ -690,7 +690,10 @@ def refine_planar_candidate(source_points, target_points, initial_pose,
         return alignment
     if (reasons == ["underconstrained_pose"]
             or (reciprocal_verified
-                and reasons == ["weak_axis_lacks_coarse_support"])):
+                and reasons in (
+                    ["weak_axis_lacks_coarse_support"],
+                    ["insufficient_bidirectional_overlap"],
+                ))):
         seed = np.asarray(initial_pose, dtype=np.float64).reshape(-1)
         if seed.size == 4 and np.isfinite(seed).all():
             pose = (float(seed[0]), float(seed[1]), float(seed[2]),

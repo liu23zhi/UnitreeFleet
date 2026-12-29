@@ -134,6 +134,19 @@ class RecentLivePointCloudTests(unittest.TestCase):
 
         self.assertEqual(kept, [candidates[0]])
 
+    def test_dense_reciprocal_capture_keeps_seed_when_overlap_ratio_is_low(self):
+        names, clouds, _centers, _devices = load_capture("20261225-073250-live-02167339")
+        seed = (-0.04297653395727312, 0.005367807307513162,
+                -0.04999999999999993, -7.915078800133962e-05)
+
+        result = refine_planar_candidate(
+            clouds[1], clouds[0], seed, reciprocal_verified=True)
+
+        self.assertIsNotNone(result)
+        self.assertFalse(result.constrained)
+        self.assertFalse(result.preserved_seed)
+        np.testing.assert_allclose(result.pose, seed, atol=1e-12)
+
     def test_robot_body_support_selects_the_true_aligned_candidate(self):
         names, clouds, centers, devices = load_capture("live-20261225-051124")
         preview = estimate_planar_preview(

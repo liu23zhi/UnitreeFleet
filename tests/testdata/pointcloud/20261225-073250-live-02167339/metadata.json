@@ -1,0 +1,90 @@
+{
+  "stage": "live-read",
+  "created_at": "2026-12-25T07:32:50.625684+08:00",
+  "clouds": {
+    "机构的": {
+      "file": "01-cloud.pcd",
+      "points": 63798,
+      "frame": "odom"
+    },
+    "宇凡的": {
+      "file": "02-cloud.pcd",
+      "points": 76204,
+      "frame": "odom"
+    }
+  },
+  "metadata": {
+    "source": "direct_local_webrtc_lidar",
+    "capture_seconds": 4.0,
+    "devices": {
+      "机构的": {
+        "name": "机构的",
+        "frames": 31,
+        "source_points": 1960196,
+        "empty_frames": 0,
+        "unsupported_frames": 0,
+        "pose": [
+          -2.496842,
+          0.745937,
+          0.314343,
+          -0.10817527908135911
+        ],
+        "center": [
+          -2.784600094664498,
+          0.7771873032794525,
+          0.314343
+        ],
+        "frame": "odom",
+        "first_frame": {
+          "frame": "odom",
+          "stamp": 1798155000.0,
+          "resolution_m": 0.05,
+          "points": 63191
+        },
+        "last_frame": {
+          "frame": "odom",
+          "stamp": 1798155000.0,
+          "resolution_m": 0.05,
+          "points": 63101
+        },
+        "errors": [],
+        "unique_points": 63798,
+        "robot_type": "go2"
+      },
+      "宇凡的": {
+        "name": "宇凡的",
+        "frames": 30,
+        "source_points": 2261337,
+        "empty_frames": 0,
+        "unsupported_frames": 0,
+        "pose": [
+          -1.701416,
+          0.157692,
+          0.314012,
+          -0.24828725572670632
+        ],
+        "center": [
+          -1.981989940513072,
+          0.22882262916189539,
+          0.314012
+        ],
+        "frame": "odom",
+        "first_frame": {
+          "frame": "odom",
+          "stamp": 1798155000.0,
+          "resolution_m": 0.05,
+          "points": 75247
+        },
+        "last_frame": {
+          "frame": "odom",
+          "stamp": 1798155000.0,
+          "resolution_m": 0.05,
+          "points": 75448
+        },
+        "errors": [],
+        "unique_points": 76204,
+        "robot_type": "go2"
+      }
+    }
+  }
+}
