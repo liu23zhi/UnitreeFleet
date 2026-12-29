@@ -95,7 +95,9 @@ Choose **Edit preset** to rename a preset, edit robot connection details, or reo
 
 For a close, same-side row, the desktop checks both positions for at least 0.4 seconds without moving if the requested heading is within 3° and any requested translation is within 5 cm. A move out to regular spacing must still reach at least 80 cm.
 
-If avoidance is off or its read-back times out, the desktop can ask for confirmation of a single same-side correction of up to 20 cm and 15°. Verify the robots and path on site and supervise the entire adjustment. The follower is limited to 6 cm/s and 5°/s. The dialog defaults to cancel and expires after 30 seconds. A change in avoidance or a loss of feedback invalidates the confirmation. The software leaves avoidance settings unchanged. Confirmation never carries over to driving, column transitions, automatic dance recovery or MCP.
+If avoidance is off or its read-back times out, the desktop can ask for confirmation of a single same-side correction of up to 20 cm and 15°. Verify the robots and path on site and supervise the entire adjustment. The follower is limited to 6 cm/s and 5°/s. The dialog defaults to cancel and expires after 30 seconds. A change in avoidance or a loss of feedback invalidates the confirmation. The software leaves avoidance settings unchanged. Confirmation never carries over to column transitions, automatic dance recovery or MCP.
+
+Local joystick driving with position hold works even when obstacle avoidance is off or unconfirmed. Releasing the controls stops motion and keeps the hold active. Supervise the path on site. Close-range speed limits, spacing checks, pose monitoring and stop controls remain active. Staged column transitions and MCP motion still require verified avoidance on both robots.
 
 ### Moving two Go2s from a close row into a column
 

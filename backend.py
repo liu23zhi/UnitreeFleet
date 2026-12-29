@@ -1180,7 +1180,7 @@ class RobotManager(QObject):
                 raise RuntimeError(_t("请在本机确认设备已恢复站立后重新启动保持。"))
 
     def _check_hold_motion(self, state, *, compact=False):
-        """Driving, MCP and staged columns never inherit a local adjustment decision."""
+        """Require verified avoidance for MCP and protected automatic maneuvers."""
         self._check_hold_context(state, compact=compact)
         if state.get("mcp_control") or compact:
             for rid in state["robot_ids"]:
@@ -1190,9 +1190,9 @@ class RobotManager(QObject):
                 if state.get("mcp_control"):
                     raise RuntimeError(_t("MCP 移动要求所有设备的避障均已确认开启。"))
                 if avoidance.actual is False:
-                    raise RuntimeError(_t("「{name}」的避障已关闭。近距保持和换列要求两台设备均确认开启避障。",
+                    raise RuntimeError(_t("「{name}」的避障已关闭。本次自动调整要求两台设备均确认开启避障。",
                                           name=self._robots[rid].name))
-                raise RuntimeError(_t("近距保持和换列需要两台设备均已确认开启避障，请检查避障回读。"))
+                raise RuntimeError(_t("本次自动调整需要两台设备均已确认开启避障，请检查避障回读。"))
 
     def manual_relative_slots(self, robot_ids, reference_id=None):
         """Current slots in the active manual hold's reference body frame."""
@@ -2612,6 +2612,9 @@ class RobotManager(QObject):
         ids = state["robot_ids"]
         leader = state["reference_id"]
         remote = state.get("mcp_control", False)
+        # Only the desktop joystick can drive a held pair without a verified
+        # avoidance read-back. Keep the close-range pose and posture checks.
+        check_drive = self._check_hold_motion if remote else self._check_hold_context
         settled_yaw = _MCP_ALIGN_YAW_TOLERANCE_RAD if remote else _FORMATION_ALIGN_YAW_TOLERANCE_RAD
         review_timeout = 2.0
         pubs = state["pubs"]
@@ -2966,7 +2969,7 @@ class RobotManager(QObject):
         column_index = 0
         review_only = False
         local_request = None
-        protect_followup_drive = False
+        strict_after_adjustment = False
         formation_clearance_recovering = False
         formation_waiting = False
         formation_started_at = 0.0
@@ -3183,7 +3186,7 @@ class RobotManager(QObject):
                         settled_distance = _MCP_ALIGN_POSITION_TOLERANCE_M
                     if (remote or compact_layout) and formation.get("disable_avoidance"):
                         raise RuntimeError(_t("MCP 移动要求所有设备的避障均已确认开启。") if remote else
-                                           _t("近距保持和换列需要两台设备均已确认开启避障，请检查避障回读。"))
+                                           _t("本次自动调整需要两台设备均已确认开启避障，请检查避障回读。"))
                     await set_formation_avoidance(bool(formation.get("disable_avoidance")))
                     if (state.get("formation_revision") != formation_revision
                             or state.get("formation_spec") is not formation or state.get("input")
@@ -3216,7 +3219,7 @@ class RobotManager(QObject):
                                     logger.info("本机近距微调未获确认 revision=%s", formation_revision)
                                     continue
                                 logger.info("本机近距微调已单次确认 revision=%s", formation_revision)
-                                protect_followup_drive = True
+                                strict_after_adjustment = True
                                 poses_now = map_poses(state["latest_poses"])
                                 reference_now = poses_now[leader]
                                 updated = relative_slot(reference_now, poses_now[wing])
@@ -3571,7 +3574,7 @@ class RobotManager(QObject):
                                    else _t("排布完成，已建立新的队形。"))
                     if (review_only or local_request is not None) and any(
                             not self.avoidance_state(rid).verified_on for rid in ids):
-                        message += _t("近距保持驾驶仍需两机避障均确认开启。")
+                        message += _t("避障未确认开启，手动保持驾驶时请留意周围障碍。")
                     self.relative_position_status.emit(state["hold_id"], message)
                     continue
                 # A near-row body can twist without taking a step. Do not let
@@ -3812,9 +3815,9 @@ class RobotManager(QObject):
                 continue
             idle_since = None
             idle_poses = None
-            # The local exception was for one correction only, including
-            # when it widened the pair beyond the normal 80 cm threshold.
-            self._check_hold_motion(state, compact=protect_followup_drive)
+            # Preserve the stricter feedback checks after a small correction,
+            # even if it widened the pair beyond 80 cm.
+            check_drive(state, compact=strict_after_adjustment)
             if auto_task is not None and not auto_task.done():
                 logger.info(
                     "主界面手动输入抢占后台点云核验 reference=%s axes=%r",
@@ -3832,7 +3835,7 @@ class RobotManager(QObject):
                     minimum = min(_FORMATION_EMERGENCY_CLEARANCE_M, max(MIN_CENTER_CLEARANCE_M, baseline - .02))
                     if len(ids) == 2 and min(baseline, distance) < DEFAULT_SPACING_M:
                         compact_drive = True
-                        self._check_hold_motion(state, compact=True)
+                        check_drive(state, compact=True)
                         minimum = max(MIN_CENTER_CLEARANCE_M, min(baseline, DEFAULT_SPACING_M) - .02)
                     elif remote:
                         minimum = max(_FORMATION_EMERGENCY_CLEARANCE_M,
@@ -3909,7 +3912,7 @@ class RobotManager(QObject):
                     commands, min(baseline, distance), position_error, heading_error, manual_pair_weight)
                 if compact_drive and compact_commands(poses, commands) is None:
                     raise RuntimeError(_t("近距横排预计净空不足，已停止整组移动。"))
-            self._check_hold_motion(state, compact=compact_drive or protect_followup_drive)
+            check_drive(state, compact=compact_drive or strict_after_adjustment)
             state["moving"] = True
             for rid, command in commands.items():
                 payload = self._formation_joystick_payload(command)

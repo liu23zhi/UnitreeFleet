@@ -19,6 +19,7 @@ from test_relative_position_backend import _FakeRobot
 from formation_layout import FormationSlot
 from formation_dialog import FormationLayoutDialog, LocalAdjustmentDialog
 from go2_avoidance import AvoidanceState
+from go2_simulator import SimulatedPair
 
 
 class ManualHoldUiTests(unittest.TestCase):
@@ -78,6 +79,67 @@ class ManualHoldUiTests(unittest.TestCase):
             self.panel.on_selection_changed([])
         send.assert_called_once_with(self.ids, 0.0, 0.0, 0.0, 0.0, context=context)
         self.assertEqual(self.panel._ly, 0.0)
+
+    def test_disabling_avoidance_keeps_the_original_relative_target(self):
+        pair = SimulatedPair(self.manager)
+        self.addCleanup(pair.stop)
+        ids = [robot.id for robot in pair.robots]
+        self.panel.on_selection_changed(ids)
+        self.manager.set_ground_alignment(
+            pair.leader.id, {r.id: (*r.origin, 0., 0.) for r in pair.robots}, dict.fromkeys(ids, "odom"))
+
+        def wait_for(condition):
+            deadline = time.monotonic() + 2.
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                if condition():
+                    return
+                time.sleep(.01)
+            self.fail(self.panel._manual_hold_status.text())
+
+        def ready():
+            return self.manager._manual_hold_state is not None and self.panel._manual_hold_future is None
+
+        def forward_offset():
+            return pair.follower.x - pair.leader.x
+
+        wait_for(lambda: all(self.manager.avoidance_state(r).verified_on for r in ids))
+        self.panel._manual_hold_check.click()
+        wait_for(ready)
+        hold = self.manager._manual_hold_state
+        original = forward_offset()
+        # A lag present at switch-off must not be adopted as the new target.
+        pair.follower.x -= .12
+        wait_for(lambda: self.manager.manual_relative_slots(ids)[pair.follower.id].forward_m < original - .11)
+        with patch("go2_safety_panel.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            self.panel._safety_panel.disable_button.click()
+        wait_for(lambda: all(self.manager.avoidance_state(r).actual is False for r in ids))
+        self.assertFalse(any(r.sticks() for r in pair.robots))
+        movement = self.panel.get_active_panel()
+        movement.key_press("forward")
+        try:
+            wait_for(lambda: pair.leader.x > .01 and forward_offset() > original - .115)
+        finally:
+            movement.key_release("forward")
+        wait_for(lambda: all(r.sticks() and not any(r.sticks()[-1].values()) for r in pair.robots))
+        self.assertIs(self.manager._manual_hold_state, hold)
+        self.assertTrue(self.panel._manual_hold_check.isChecked())
+        self.assertFalse(any(r.avoidance for r in pair.robots))
+
+        # Starting a fresh hold with both switches already off also works.
+        self.panel._manual_hold_check.click()
+        wait_for(lambda: self.manager._manual_hold_state is None)
+        self.panel._manual_hold_check.click()
+        wait_for(ready)
+        restarted = self.manager._manual_hold_state
+        movement.key_press("back")
+        try:
+            wait_for(lambda: all(r.sticks()[-1]["ly"] < 0. for r in pair.robots))
+        finally:
+            movement.key_release("back")
+        wait_for(lambda: all(not any(r.sticks()[-1].values()) for r in pair.robots))
+        self.assertIs(self.manager._manual_hold_state, restarted)
+        self.assertFalse(any(r.avoidance for r in pair.robots))
 
     def test_direct_short_tap_sends_press_and_release_before_the_next_timer(self):
         movement = self.panel.get_active_panel()

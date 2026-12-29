@@ -523,10 +523,10 @@ _EN: dict[str, str] = {
         "Obstacle avoidance stays unchanged. Check the surroundings.\nThe robots will turn slowly. Continue?",
     "队形位姿过期或不同步，已停止整组移动。": "Stale or unsynchronized poses. Group movement stopped.",
     "MCP 移动要求所有设备的避障均已确认开启。": "MCP motion requires verified obstacle avoidance on all devices.",
-    "「{name}」的避障已关闭。近距保持和换列要求两台设备均确认开启避障。":
-        "Obstacle avoidance is off on {name}. Both robots must have it verified on for close holds and column moves.",
-    "近距保持和换列需要两台设备均已确认开启避障，请检查避障回读。":
-        "Check obstacle avoidance on both robots. Close holds and column moves require it to be verified on.",
+    "「{name}」的避障已关闭。本次自动调整要求两台设备均确认开启避障。":
+        "Obstacle avoidance is off on {name}. This automatic adjustment requires verified avoidance on both robots.",
+    "本次自动调整需要两台设备均已确认开启避障，请检查避障回读。":
+        "Check the read-back. This automatic adjustment requires verified avoidance on both robots.",
     "请在本机确认设备已恢复站立后重新启动保持。": "Confirm standing locally, then restart the hold.",
     "实时站位已变化，目标超出 MCP 调整范围。": "Updated positions exceed the MCP adjustment limits.",
     "摆正时设备间距不足，已停止整组移动。": "Insufficient clearance during alignment. Group movement stopped.",
@@ -556,7 +556,8 @@ _EN: dict[str, str] = {
         "One low-speed adjustment in progress. Supervise on site and use Stop movement to interrupt.",
     "本次微调已取消，未发送移动指令。": "Adjustment cancelled. No movement commands sent.",
     "本次摆正已完成，朝向差 {yaw:.1f}°。": "Headings aligned. Remaining difference {yaw:.1f}°.",
-    "近距保持驾驶仍需两机避障均确认开启。": " Driving in close formation still requires verified avoidance on both robots.",
+    "避障未确认开启，手动保持驾驶时请留意周围障碍。":
+        " Avoidance is unconfirmed. Watch for obstacles while driving in formation.",
     "本次微调已完成。位置误差 {cm:.1f} cm，朝向差 {yaw:.1f}°。":
         "Adjustment complete. Position error {cm:.1f} cm, heading error {yaw:.1f}°.",
     "避障状态已变化，本次微调确认已失效。":

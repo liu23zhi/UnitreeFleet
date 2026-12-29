@@ -382,15 +382,74 @@ class FormationAlignmentTests(unittest.TestCase):
                                          follower=(0., -1.801, 0.)))
         self._assert_group_stopped(state)
 
-    def test_widening_permission_does_not_grant_subsequent_hold_driving(self):
+    def test_local_hold_driving_after_widening_does_not_need_a_second_decision(self):
         state = self._confirm_widen_to_eighty()
         pose = (0., -1.801, 0.)
         self.assertTrue(self._wait_until(lambda: state["formation_result"] == "aligned", follower=pose))
-        count = len(self._moves("follower"))
         self.manager.update_manual_relative_position_input(self.ids, 0., .6, 0.).result(1)
-        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None, follower=pose))
-        self.assertEqual(len(self._moves("follower")), count)
-        self.assertIn("避障", state["hold_error"])
+        self.assertTrue(self._wait_until(lambda: state["moving"], follower=pose, timeout=.6))
+        self.assertTrue(all(self._moves(rid)[-1]["x"] > 0 for rid in self.ids))
+        self.manager.update_manual_relative_position_input(self.ids, 0., 0., 0.).result(1)
+        self.assertIs(self.manager._manual_hold_state, state)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_close_manual_drive_with_avoidance_off_and_unknown_stays_in_hold(self):
+        state = self._local_pair(yaw=0.)
+        with patch.object(self.manager, "set_avoidance") as switch:
+            for direction in (1., -1.):
+                self.manager.update_manual_relative_position_input(self.ids, 0., direction, 0.).result(1)
+                self.assertTrue(self._wait_until(
+                    lambda: state["moving"], follower=self.initial, timeout=.6))
+                for rid in self.ids:
+                    self.assertAlmostEqual(self._moves(rid)[-1]["x"], direction * .06)
+                self.manager.update_manual_relative_position_input(self.ids, 0., 0., 0.).result(1)
+                self.assertIs(self.manager._manual_hold_state, state)
+                for rid in self.ids:
+                    self.assertFalse(any(self._moves(rid)[-1].values()))
+            switch.assert_not_called()
+        self.assertFalse(self.requests)
+        # A manual drive must not grant a later automatic adjustment.
+        self._ask_local(-.65)
+        self.assertTrue(self._wait_until(lambda: bool(self.requests), follower=self.initial))
+        self.requests[0].decision.set_result(False)
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "cancelled", follower=self.initial))
+
+    def test_close_manual_drive_keeps_clearance_checks_through_avoidance_changes(self):
+        state = self._local_pair(yaw=0., left=.5)
+        self.readings.update(dict.fromkeys(self.ids, AvoidanceState(True, True, "verified")))
+        self.manager.update_manual_relative_position_input(self.ids, 0., .6, 0.).result(1)
+        self.assertTrue(self._wait_until(lambda: state["moving"], follower=self.initial))
+        for reading in (AvoidanceState(False, None, "pending"), AvoidanceState(False, False, "verified")):
+            self.readings["follower"] = reading
+            count = state["drive_packets"]["follower"]
+            self.manager.update_manual_relative_position_input(self.ids, 0., .6, 0.).result(1)
+            self.assertTrue(self._wait_until(lambda n=count: state["drive_packets"]["follower"] > n,
+                                             follower=self.initial, timeout=.6))
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.53, 0.)))
+        self.assertIn("间距过近", state["hold_error"])
+        for rid in self.ids:
+            self.assertFalse(any(self._moves(rid)[-1].values()))
+
+    def test_close_manual_drive_without_avoidance_cannot_auto_recover(self):
+        state = self._local_pair(yaw=0.)
+        self.robots["follower"].needs_recovery = True
+        self.manager.update_manual_relative_position_input(self.ids, 0., .6, 0.).result(1)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=self.initial))
+        self.assertIn("站立", state["hold_error"])
+        for robot in self.robots.values():
+            self.assertFalse(any(topic in (RTC_TOPIC["WIRELESS_CONTROLLER"], RTC_TOPIC["SPORT_MOD"])
+                                 for topic, *_ in robot.conn.datachannel.pub_sub.published))
+
+    def test_close_mcp_drive_still_requires_verified_avoidance(self):
+        state = self._local_pair(yaw=0., mcp=True)
+        self.manager.update_manual_relative_position_input(self.ids, 0., .6, 0.).result(1)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=self.initial))
+        self.assertIn("MCP", state["hold_error"])
+        self.assertFalse(self.requests)
+        self.assertFalse(any(self._moves(rid) for rid in self.ids))
 
     def test_recovery_is_never_sent_by_stationary_review(self):
         state = self._local_pair(yaw=1.)
