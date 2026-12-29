@@ -1,7 +1,7 @@
 import os
+import time
 import unittest
 from concurrent.futures import Future
-from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -10,11 +10,12 @@ from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
 
 with patch("logging.handlers.RotatingFileHandler",
            return_value=__import__("logging").NullHandler()):
-    from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager
+    from backend import ROBOT_TYPE_GO2, RTC_TOPIC, STATUS_CONNECTED, RobotInfo, RobotManager
     from main_window import ControlPanel, LogPanel
 
 from test_relative_position_backend import _FakeRobot
 from formation_layout import FormationSlot
+from formation_dialog import FormationLayoutDialog
 
 
 class ManualHoldUiTests(unittest.TestCase):
@@ -107,20 +108,164 @@ class ManualHoldUiTests(unittest.TestCase):
             movement._btn_back.geometry().bottom(), movement.height(),
         )
 
-    def test_formation_dialog_receives_current_manual_hold_slots(self):
+    def _checked_hold(self, reference="reference"):
         self.manager.set_ground_alignment("reference", self.transforms, self.frames)
-        current = {"reference": object(), "follower": object()}
-        fake_dialog = SimpleNamespace(
-            exec=lambda: QDialog.DialogCode.Rejected)
+        self.panel._manual_hold_check.blockSignals(True)
+        self.panel._manual_hold_check.setChecked(True)
+        self.panel._manual_hold_check.blockSignals(False)
+        return dict(robot_ids=self.ids, reference_id=reference, moving=False, formation_spec=None)
 
-        with patch.object(self.manager, "manual_relative_slots",
-                          return_value=current) as slots, \
-                patch("main_window.FormationLayoutDialog",
-                      return_value=fake_dialog) as dialog:
+    def test_formation_editor_uses_active_reference_and_keeps_existing_hold_on_cancel(self):
+        hold = self._checked_hold("follower")
+        current = {"reference": FormationSlot(.07, -.70, -4.), "follower": FormationSlot(0., 0., 0.)}
+        with (patch.object(self.manager, "_manual_hold_state", hold),
+              patch.object(self.manager, "manual_relative_slots", return_value=current) as slots,
+              patch("main_window.FormationLayoutDialog") as dialog,
+              patch.object(self.manager, "cancel_relative_position_hold") as cancel):
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
             self.panel._open_formation_layout_dialog()
+            slots.assert_called_once_with(self.ids, "follower")
+            self.assertEqual(dialog.call_args.args[2], "follower")
+            self.assertIs(dialog.call_args.kwargs["current_slots"], current)
+            cancel.assert_not_called()
+            self.assertTrue(self.panel._manual_hold_check.isChecked())
 
-        slots.assert_called_once_with(self.ids)
-        self.assertIs(dialog.call_args.kwargs["current_slots"], current)
+    def test_layout_reads_live_positions_before_preview_and_releases_temporary_hold_on_cancel(self):
+        self.manager.set_ground_alignment("reference", self.transforms, self.frames)
+        startup = Future()
+        hold = dict(robot_ids=self.ids, reference_id="reference", moving=False, formation_spec=None)
+        current = {"reference": FormationSlot(0., 0., 0.), "follower": FormationSlot(-.07, .70, 4.)}
+        with (patch.object(self.manager, "start_manual_relative_position_hold", return_value=startup) as read,
+              patch.object(self.manager, "start_manual_formation") as move,
+              patch.object(self.manager, "cancel_relative_position_hold") as cancel,
+              patch.object(self.manager, "manual_relative_slots", return_value=current),
+              patch("main_window.FormationLayoutDialog") as dialog):
+            self.panel._open_formation_layout_dialog()
+            self.panel._tick_joystick()
+            read.assert_called_once_with(self.ids)
+            dialog.assert_not_called()
+            startup.set_result("manual")
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
+            with patch.object(self.manager, "_manual_hold_state", hold):
+                self.panel._tick_joystick()
+            self.assertIs(dialog.call_args.kwargs["current_slots"], current)
+            cancel.assert_called_once_with("manual")
+            move.assert_not_called()
+            self.assertFalse(self.panel._manual_hold_check.isChecked())
+
+    def test_first_layout_uses_telemetry_on_fake_transports_and_cancel_is_motionless(self):
+        self.manager.set_ground_alignment("reference", self.transforms, self.frames)
+        self.panel._open_formation_layout_dialog()
+        startup = self.panel._manual_hold_future
+        topic = RTC_TOPIC["LIDAR_LOCALIZATION_ODOM"]
+        pubs = [self.manager.get_robot(rid).conn.datachannel.pub_sub for rid in self.ids]
+        until = time.monotonic() + 2
+        while not startup.done() and time.monotonic() < until:
+            for pub in pubs:
+                callback = pub.subscriptions.get(topic)
+                if callback:
+                    callback({"header": {"frame_id": "odom"}, "pose": {"pose": {
+                        "position": {"x": 0., "y": 0., "z": 0.},
+                        "orientation": {"x": 0., "y": 0., "z": 0., "w": 1.}}}})
+            time.sleep(.01)
+        self.assertEqual(startup.result(timeout=.5), "manual")
+        requested_left = []
+        def inspect(editor):
+            requested_left.append(editor._left_boxes["follower"].value())
+            return QDialog.DialogCode.Rejected
+        with patch.object(FormationLayoutDialog, "exec", inspect):
+            self.panel._tick_joystick()
+        self.assertEqual(requested_left, [.8])
+        self.assertFalse(self.panel._manual_hold_check.isChecked())
+        until = time.monotonic() + 1
+        while self.manager._manual_hold_state is not None and time.monotonic() < until:
+            time.sleep(.01)
+        self.assertIsNone(self.manager._manual_hold_state)
+        for pub in pubs:
+            self.assertFalse(any(topic in (RTC_TOPIC["WIRELESS_CONTROLLER"], RTC_TOPIC["SPORT_MOD"])
+                                 for topic, *_ in pub.published))
+
+    def test_layout_startup_abort_does_not_open_editor_or_drive(self):
+        self.manager.set_ground_alignment("reference", self.transforms, self.frames)
+        with (patch.object(self.manager, "start_manual_relative_position_hold") as read,
+              patch.object(self.manager, "start_manual_formation") as move,
+              patch.object(self.manager, "cancel_relative_position_hold"),
+              patch("main_window.FormationLayoutDialog") as dialog):
+            for failure in ("stop", "missing", "error"):
+                startup = read.return_value = Future()
+                self.panel._open_formation_layout_dialog()
+                if failure == "stop":
+                    self.panel._stop_manual_hold_or_formation()
+                if failure == "error":
+                    startup.set_exception(RuntimeError("no pose"))
+                else:
+                    startup.set_result("manual")
+                self.panel._tick_joystick()
+                self.assertIsNone(self.panel._layout_startup)
+                self.assertFalse(self.panel._manual_hold_check.isChecked())
+            dialog.assert_not_called()
+            move.assert_not_called()
+
+    def test_layout_must_still_match_when_editor_returns(self):
+        hold = self._checked_hold()
+        current = {"reference": FormationSlot(0., 0., 0.), "follower": FormationSlot(-.07, .70, 4.)}
+        changed = dict(current, follower=FormationSlot(-.07, -.70, 4.))
+        layout = dict(current, follower=FormationSlot(0., .80, 0.))
+        with (patch.object(self.manager, "_manual_hold_state", hold),
+              patch.object(self.manager, "manual_relative_slots") as slots,
+              patch.object(self.manager, "start_manual_formation", return_value=Future()) as move,
+              patch("main_window.FormationLayoutDialog") as dialog):
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.mode = "layout"
+            dialog.return_value.layout = layout
+            for update in (None, changed):
+                slots.side_effect = [current, update]
+                self.panel._open_formation_layout_dialog()
+                move.assert_not_called()
+            slots.side_effect = [current, current]
+            self.panel._open_formation_layout_dialog()
+            move.assert_called_once_with(self.ids, layout=layout, straighten=False,
+                                         disable_avoidance=False)
+
+    def test_editor_losing_hold_does_not_start_or_cancel_the_new_session(self):
+        hold = self._checked_hold()
+        current = {"reference": FormationSlot(0., 0., 0.), "follower": FormationSlot(-.07, .70, 4.)}
+        def replace_hold():
+            self.manager._manual_hold_state = dict(hold)
+            return QDialog.DialogCode.Accepted
+        with (patch.object(self.manager, "_manual_hold_state", hold),
+              patch.object(self.manager, "manual_relative_slots", return_value=current),
+              patch.object(self.manager, "cancel_relative_position_hold") as cancel,
+              patch.object(self.manager, "start_manual_formation") as move,
+              patch("main_window.FormationLayoutDialog") as dialog):
+            dialog.return_value.exec.side_effect = replace_hold
+            self.panel._edit_current_formation(temporary=True)
+            cancel.assert_not_called()
+            move.assert_not_called()
+
+    def test_confirmation_cannot_authorize_a_reconnected_robot(self):
+        self.manager.set_ground_alignment("reference", self.transforms, self.frames)
+        def reconnect(*args):
+            self.manager.robots["follower"].conn = _FakeRobot("follower")
+            return QMessageBox.StandardButton.Yes
+        with (patch("main_window.QMessageBox.question", side_effect=reconnect),
+              patch.object(self.panel, "_start_manual_formation") as start,
+              patch.object(self.panel, "_open_mapping_dialog") as open_map):
+            self.panel._auto_straighten()
+            start.assert_not_called()
+            open_map.assert_not_called()
+            self.assertIsNone(self.panel._pending_formation)
+
+    def test_emergency_stop_clears_pending_alignment_and_dance_resume(self):
+        self.panel._pending_formation = "straighten"
+        self.panel._pending_dance_resume = {"ids": self.ids}
+        self.panel._dance_resume_timer.start(5000)
+        with patch.object(self.manager, "emergency_stop_go2") as stop:
+            self.panel._on_emergency_stop()
+            stop.assert_called_once_with(self.ids)
+        self.assertIsNone(self.panel._pending_formation)
+        self.assertIsNone(self.panel._pending_dance_resume)
+        self.assertFalse(self.panel._dance_resume_timer.isActive())
 
     def test_formation_buttons_are_available_before_calibration(self):
         self.assertFalse(self.panel._manual_hold_check.isEnabled())
@@ -178,7 +323,7 @@ class ManualHoldUiTests(unittest.TestCase):
         self.assertIs(self.panel._manual_hold_future, startup)
         startup.set_result("manual")
 
-    def test_close_layout_temporarily_disables_avoidance(self):
+    def test_close_layout_leaves_avoidance_enabled(self):
         self.manager.set_ground_alignment("reference", self.transforms, self.frames)
         layout = {
             "reference": FormationSlot(0.0, 0.0, 0.0),
@@ -189,7 +334,7 @@ class ManualHoldUiTests(unittest.TestCase):
                           return_value=startup) as start:
             self.panel._start_manual_formation(layout=layout)
         start.assert_called_once_with(self.ids, layout=layout, straighten=False,
-                                      disable_avoidance=True)
+                                      disable_avoidance=False)
         startup.set_result("manual")
 
     def test_dance_action_restores_pre_dance_formation_after_pause(self):

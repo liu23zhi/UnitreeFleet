@@ -1713,22 +1713,42 @@ def estimate_recent_planar_pose(source_points, target_points, robot_centers):
     Use distinct raised XY cells away from both bodies, then independently
     search in reverse. Reject ambiguous fits instead of picking a side.
     """
+    preview = _recent_planar_preview(source_points, target_points, robot_centers)
+    return preview.poses[0] if preview.poses else None
+
+
+def _recent_planar_preview(source_points, target_points, robot_centers):
+    """Return a rejection stage without exposing raw scans or device details."""
     import cv2
+
+    def reject(reason):
+        logger.info("新增点云校准未通过：%s", reason)
+        return PlanarPosePreview((), reason="insufficient_recent_structure:" + reason)
 
     centers = _as_points(robot_centers)
     if centers.shape != (2, 3):
-        return None
+        return reject("缺少双机中心位置")
     structures = []
-    for raw, center in zip((source_points, target_points), centers):
+    for role, raw, center in zip(("跟随机", "基准机"), (source_points, target_points), centers):
         points = _as_points(raw)
         radius = np.linalg.norm(points[:, :2] - center[:2], axis=1)
         raised = points[(points[:, 2] >= center[2] - .15) & (radius > 1.05)]
-        if len(raised) < 30 or np.ptp(raised[:, 2]) < .15:
-            return None
+        if len(raised) < 30:
+            return reject(f"{role}有效离地点不足（{len(raised)}/30）")
+        if np.ptp(raised[:, 2]) < .15:
+            return reject(f"{role}离地点高度跨度不足 15 cm")
         raised[:, 2] = 0.
-        xy = voxel_downsample(raised, .075)
-        if len(xy) < 30 or np.linalg.eigvalsh(np.cov(xy[:, :2].T))[0] < .08:
-            return None
+        # The first return in a cell depends on packet order. Pick the measured
+        # point nearest its cell center, then break ties by XY for repeatability.
+        cell = .075
+        offset = (raised[:, :2] / cell) % 1.0 - .5
+        center_distance = np.sum(offset * offset, axis=1)
+        order = np.lexsort((raised[:, 1], raised[:, 0], center_distance))
+        xy = voxel_downsample(raised[order], cell)
+        if len(xy) < 30:
+            return reject(f"{role}有效离地格不足（{len(xy)}/30）")
+        if np.linalg.eigvalsh(np.cov(xy[:, :2].T))[0] < .08:
+            return reject(f"{role}离地结构横向覆盖不足")
         # Bound the pairwise distance matrix even on large live maps.
         structures.append(_registration_sample(xy, 256))
 
@@ -1742,32 +1762,42 @@ def estimate_recent_planar_pose(source_points, target_points, robot_centers):
             score = _registration_overlap(_transform_points(source, pose), target, .22)
             ranked.append((score, pose, _transform_points(anchor[None], pose)[0]))
         if not ranked:
-            return None
+            return None, f"缺少充分的共同结构（{len(seeds)} 个初值均未通过拟合）"
         ranked.sort(key=lambda item: -item[0])
         score, pose, center = ranked[0]
         if score < .47:
-            return None
+            return None, f"重叠评分不足（{score:.4f}，要求 ≥ 0.47）"
         for alternative, other, location in ranked[1:]:
             if score - alternative >= .06:
                 break
             if (math.dist(center[:2], location[:2]) > .10
                     or abs(math.remainder(pose[3] - other[3], math.tau)) > math.radians(3)):
-                return None
-        return pose
+                return None, f"存在互相冲突的近分候选（{score:.4f}、{alternative:.4f}）"
+        return pose, ""
 
-    forward = best(*structures, centers[0])
-    if forward is None or not go2_centers_separated(forward, *centers):
-        return None
-    reverse = best(*structures[::-1], centers[1])
+    forward, reason = best(*structures, centers[0])
+    if forward is None:
+        return reject("正向配准" + reason)
+    if not go2_centers_separated(forward, *centers):
+        return reject("正向配准两机中心过近")
+    reverse, reason = best(*structures[::-1], centers[1])
     if reverse is None:
-        return None
-    moved = _transform_points(centers[:1], forward)
-    returned = _transform_points(moved, reverse)
-    if (math.dist(returned[0], centers[0]) > _RECIPROCAL_PROMOTION_TRANSLATION_M
-            or abs(math.remainder(forward[3] + reverse[3], math.tau)) > _RECIPROCAL_PROMOTION_YAW_RAD):
-        return None
+        return reject("反向配准" + reason)
+    if not go2_centers_separated(reverse, *centers[::-1]):
+        return reject("反向配准两机中心过近")
+    # A small rotation around one center can still move the other center.
+    # Require the same closure bound regardless of the selected reference.
+    def closure(center, first, second):
+        moved = _transform_points(center[None], first)
+        return math.dist(_transform_points(moved, second)[0], center)
+
+    shift = max(closure(centers[0], forward, reverse), closure(centers[1], reverse, forward))
+    angle = abs(math.remainder(forward[3] + reverse[3], math.tau))
+    if shift > _RECIPROCAL_PROMOTION_TRANSLATION_M or angle > _RECIPROCAL_PROMOTION_YAW_RAD:
+        return reject(f"双向回环偏差过大（{shift * 100:.2f} cm、{math.degrees(angle):.2f}°）")
     # On the same floor the two sensor heights provide a local vertical datum.
-    return forward[0], forward[1], float(centers[1, 2] - centers[0, 2]), forward[3]
+    pose = forward[0], forward[1], float(centers[1, 2] - centers[0, 2]), forward[3]
+    return PlanarPosePreview((pose,), reason="recent_structure", reciprocal=True)
 
 
 def estimate_planar_preview(source_points=None, target_points=None, *, robot_centers=None,
@@ -1778,9 +1808,9 @@ def estimate_planar_preview(source_points=None, target_points=None, *, robot_cen
     supplies the two full maps as a fallback when updates are inconclusive.
     """
     if recent_points is not None and robot_centers is not None:
-        pose = estimate_recent_planar_pose(*recent_points, robot_centers)
-        if pose is not None:
-            return PlanarPosePreview((pose,), reason="recent_structure", reciprocal=True)
+        preview = _recent_planar_preview(*recent_points, robot_centers)
+        if preview.poses or (source_points is None and target_points is None):
+            return preview
     if source_points is None and target_points is None:
         return PlanarPosePreview((), reason="insufficient_recent_structure")
     return _estimate_pair(source_points, target_points, robot_centers, review=True)

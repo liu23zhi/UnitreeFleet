@@ -14,6 +14,7 @@ PRESET_ROW = "row"
 PRESET_COLUMN = "column"
 PRESET_GRID = "grid"
 MAX_LAYOUT_OFFSET_M = 10.0
+MIN_CENTER_CLEARANCE_M = 0.80
 
 
 @dataclass(frozen=True)
@@ -53,13 +54,23 @@ def preset_slots(robot_ids, reference_id, preset, spacing_m, columns=None,
     if preset not in (PRESET_ROW, PRESET_COLUMN, PRESET_GRID):
         raise ValueError("unknown formation preset")
 
-    current = None
+    if preset == PRESET_GRID:
+        if columns is None:
+            columns = math.ceil(math.sqrt(len(ids)))
+        if type(columns) is not int or columns < 1:
+            raise ValueError("grid columns must be a positive integer")
+        columns = min(columns, len(ids))
+        ref_row, ref_col = divmod(ref_index, columns)
+        # A single line of grid cells is the same as a row or column,
+        # including every possible grid layout for a pair.
+        if columns == len(ids):
+            preset = PRESET_ROW
+        elif columns == 1:
+            preset = PRESET_COLUMN
+
     if current_slots is not None and preset in (PRESET_ROW, PRESET_COLUMN):
-        try:
-            current = normalize_slots(ids, reference_id, current_slots)
-        except ValueError:
-            current = None
-    if current is not None:
+        # Invalid telemetry must never silently turn into a list-order layout.
+        current = normalize_slots(ids, reference_id, current_slots)
         # Preserve the side each follower is already on, nearest-first.  A
         # preset should tidy a row or column, not send neighbours across the
         # reference body (and each other) just to follow list order.
@@ -82,16 +93,6 @@ def preset_slots(robot_ids, reference_id, preset, spacing_m, columns=None,
                     0.0,
                 )
         return result
-
-    if preset == PRESET_GRID:
-        if columns is None:
-            columns = max(1, math.ceil(math.sqrt(len(ids))))
-        if type(columns) is not int or columns < 1:
-            raise ValueError("grid columns must be a positive integer")
-        columns = min(columns, len(ids))
-        ref_row, ref_col = divmod(ref_index, columns)
-    else:
-        columns = None
 
     result = {}
     for index, rid in enumerate(ids):
@@ -160,6 +161,7 @@ def normalize_slots(robot_ids, reference_id, slots) -> dict[str, FormationSlot]:
 
 __all__ = [
     "MAX_LAYOUT_OFFSET_M",
+    "MIN_CENTER_CLEARANCE_M",
     "PRESET_COLUMN",
     "PRESET_GRID",
     "PRESET_ROW",

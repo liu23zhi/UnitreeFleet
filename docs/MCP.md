@@ -88,10 +88,15 @@
 | `connect_preset` | 传 `name_in_app`，按已保存的 Go2 / G1 配置连接，复用已有设备。之后通过 `fleet_status` 核对连接和顺序。 |
 | `select_pair` | 用 `reference_id` 和 `follower_id` 选中两台已连接的 Go2。以下双机工具也要传这两个 ID。 |
 | `refresh_avoidance` | 请求读取双机避障状态，不切换开关。 |
-| `calibrate_pair` | 静止采集双机点云，两次独立双向配准一致才更新。查询 `last_task.status` 确认结果。 |
-| `start_hold` | 在已校准的双机上启动保持，等待 `hold` 为 `ready`。 |
+| `calibrate_pair` | 静止采集两轮新增点云。若已确认同向横排，可传 `follower_side` 为 `left` 或 `right`（以基准机朝向为准）。此信息只复核结果，不参与拟合。 |
+| `start_hold` | 启动静止保持，等待 `hold` 为 `ready`。有 MCP 校准记录时，首帧与校准位置差超过 5 cm 或偏航差超过 2° 会停止。 |
+| `straighten_pair` | 仅对跟随机发转向指令。要求已就绪、中心距至少 80 cm、朝向差不超过 10°。摆正中发现间距不足或平移超过 5 cm 时停组。 |
 | `adjust_formation` | MCP 保持中，给出相对基准机的**目标站位** `forward_m`、`left_m`、`yaw_deg`。每次相对当前位置最多变化 20 厘米和 10°，目标间距至少 80 厘米。 |
 | `drive_hold` | MCP 保持中，给出 `forward_mps`、`left_mps`、`duration_ms`。合速度上限 0.12 米/秒，100 至 800 毫秒后撤销输入。 |
+
+双机测试先用 `refresh_avoidance` 复核两机避障，再静止运行 `calibrate_pair`。等 `fleet_status.last_task.status` 为 `ok`，核对 `calibration` 中的参考机、侧别、距离、相对朝向和两轮差值。失败或取消后 MCP 会停用原标定，查看 `last_task.message` 和 `calibration_error`，重新校准。静止读数变化小只说明重复性，仍需对照现场检查方向和距离。
+
+保持时 `slot` 是跟随机在基准机坐标系下的实时估算，`calibration.slot` 是校准时的快照。每次操作前核对两者与现场，只有 `hold=ready` 才可申请下一步。位姿失联、过期、不同步或避障失效会阻断运动。速度限制作用于控制指令，不能据此推算实际位移。客户端断开不会自动释放保持，结束时调用 `stop` 并核对两机控制权。
 
 只读查询和编舞无需实机权限。连接、选择、双机操作、播放和写入设备配置需本机勾选 **允许实机控制和写入设备配置（仅本次）**。设备地址、SN、Token、AES 密钥和机型可在「配置连接 → 编辑配置」里离线修改。工具不会返回设备凭据。
 

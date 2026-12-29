@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import math
+from itertools import combinations
 
 from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QPainter, QPen
@@ -13,6 +14,7 @@ from PyQt6.QtWidgets import (
 
 from formation_layout import (
     MAX_LAYOUT_OFFSET_M,
+    MIN_CENTER_CLEARANCE_M,
     PRESET_COLUMN,
     PRESET_GRID,
     PRESET_ROW,
@@ -185,7 +187,8 @@ class FormationLayoutDialog(QDialog):
         self._ids = list(robot_ids)
         self._names = dict(robot_names)
         self._reference_id = reference_id
-        self._starting_slots = current_slots
+        self._starting_slots = (normalize_slots(self._ids, reference_id, current_slots)
+                                if current_slots is not None else None)
         self.mode = None
         self.layout = None
         self._updating = False
@@ -206,14 +209,18 @@ class FormationLayoutDialog(QDialog):
         self._preset_combo = QComboBox()
         for value, label in _PRESET_LABELS:
             self._preset_combo.addItem(tr(label), value)
+        if self._starting_slots and len(self._ids) == 2:
+            other = next(slot for rid, slot in self._starting_slots.items() if rid != reference_id)
+            if abs(other.forward_m) > abs(other.left_m):
+                self._preset_combo.setCurrentIndex(self._preset_combo.findData(PRESET_COLUMN))
         self._preset_combo.currentIndexChanged.connect(self._sync_preset_controls)
         controls.addWidget(self._preset_combo)
         controls.addWidget(QLabel(tr("间距")))
         self._spacing_spin = QDoubleSpinBox()
-        self._spacing_spin.setRange(0.30, 3.00)
+        self._spacing_spin.setRange(MIN_CENTER_CLEARANCE_M, 3.00)
         self._spacing_spin.setDecimals(2)
         self._spacing_spin.setSingleStep(0.10)
-        self._spacing_spin.setValue(0.80)
+        self._spacing_spin.setValue(MIN_CENTER_CLEARANCE_M)
         self._spacing_spin.setSuffix(" m")
         controls.addWidget(self._spacing_spin)
         self._columns_spin = QSpinBox()
@@ -262,13 +269,9 @@ class FormationLayoutDialog(QDialog):
         root.addLayout(grid)
 
         note = QLabel(tr(
-            "正数表示基准前方/左方；参考设备固定在原点。"
-            "横排/纵列会沿用各设备当前所在侧，按距离由近到远排列，避免默认换边。"
-            "机器人会以低速自动移动。目标与基准的中心间距至少 0.80 m；"
-            "目标较近时会临时关闭跟随设备的 Go2 避障并在结束/中止后恢复，"
-            "系统会让大幅换侧的路径绕开基准设备，间距过近时停止调整。"
-            "请确认目标位置和移动路径不会碰到其他设备或障碍；"
-            "可用“停止移动”或取消勾选保持来中断。"
+            "正数表示基准前方或左方。横排和纵列按当前站位分配，参考设备固定在原点。"
+            "各目标中心间距至少 0.80 m，调整时不会自动关闭避障。"
+            "请核对目标和沿途空间，可用「停止移动」或取消保持来中断。"
         ))
         note.setWordWrap(True)
         note.setStyleSheet("color:#a6adc8;")
@@ -342,6 +345,9 @@ class FormationLayoutDialog(QDialog):
         try:
             slots = normalize_slots(
                 self._ids, self._reference_id, self._current_slots())
+            if any(math.hypot(a.forward_m - b.forward_m, a.left_m - b.left_m)
+                   < MIN_CENTER_CLEARANCE_M - 1e-9 for a, b in combinations(slots.values(), 2)):
+                raise ValueError(tr("各目标位置之间的中心间距至少为 0.80 m。"))
         except ValueError as exc:
             logger.warning(
                 "队形对话框参数校验失败 error=%s reference=%s raw_slots=%r",

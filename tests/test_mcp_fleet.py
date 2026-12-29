@@ -1,9 +1,11 @@
 """Exercise real control widgets + backend with fake transports and synthetic odometry."""
 import json
+import math
 import os
 import time
 import unittest
 from concurrent.futures import Future
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -23,6 +25,7 @@ from backend import (
     RobotManager,
 )
 from fleet_mcp import ToolError
+from go2_avoidance import AvoidanceState
 from lidar_mapping import PlanarPosePreview
 from main_window import ControlPanel, LogPanel, RobotListPanel
 from mcp_fleet import FleetControl
@@ -52,6 +55,8 @@ class FleetControlTests(unittest.TestCase):
         self.panel = window._control_panel = ControlPanel(manager, LogPanel(window), window)
         self.devices.selectionChanged.connect(self.panel.on_selection_changed)
         self.control = FleetControl(window)
+        self.avoidance = Mock(return_value=AvoidanceState(status="verified", actual=True))
+        manager.avoidance_state = self.avoidance
         self.panel.manual_control_requested.connect(self.control.take_over)
         self.call = self.control.dispatch
         self.addCleanup(window.close)
@@ -99,39 +104,204 @@ class FleetControlTests(unittest.TestCase):
         with self.assertRaises(ToolError):
             self.call("drive_hold", DRIVE)
 
+    def emit(self, rid, callback, points, *, center=(0., 0., .3), yaw=0., age=0., frame="odom"):
+        now = time.monotonic()
+        callback(np.asarray(points), SimpleNamespace(
+            frame_id=frame, robot_center=center, pose=(*center, yaw) if yaw is not None else None,
+            captured_monotonic=now - age, received_monotonic=now,
+            connection=self.manager.robots[rid].conn))
+
+    async def capture(self, rid, callback):
+        self.emit(rid, callback, [[0., 0., .1]])
+        self.emit(rid, callback, [[0., 0., .1], [.2, 0., .1]])
+
+    def run_calibration(self, args=PAIR):
+        self.call("calibrate_pair", args)
+        self.wait_until(lambda: not self.control.job or self.control.job.done(), timeout=6)
+        return self.call("fleet_status", {})
+
     def test_calibration_requires_two_consistent_reciprocal_windows(self):
         self.call("select_pair", PAIR)
 
-        async def attach(rid, callback):
-            callback(np.array([[0., 0., .1], [.2, 0., .1]]),
-                     SimpleNamespace(frame_id="odom", robot_center=(0., 0., .3), pose=None,
-                                     captured_monotonic=None, connection=self.manager.robots[rid].conn))
-
         fit = PlanarPosePreview(((0., 1., 0., 0.),), reciprocal=True)
         other = PlanarPosePreview(((0., 1.05, 0., 0.),), reciprocal=True)
-        with (patch.multiple("mcp_fleet", _AUTO_CORRECTION_MIN_FRAMES=1,
+        with (patch.multiple("mcp_fleet", _AUTO_CORRECTION_MIN_FRAMES=2,
                              _AUTO_CORRECTION_MIN_POINTS=1),
-              patch.object(self.manager, "_attach_lidar_preview", side_effect=attach),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=self.capture),
               patch.object(self.manager, "_detach_lidar_preview") as detach,
               patch("mcp_fleet.estimate_planar_preview", side_effect=[fit, other, fit, fit])):
             for expected in ("failed", "ok"):
-                self.call("calibrate_pair", PAIR)
-                self.wait_until(lambda: not self.control.job or self.control.job.done())
-                status = self.call("fleet_status", {})
+                status = self.run_calibration()
                 self.assertEqual(status["last_task"]["status"], expected)
                 self.assertEqual(status["calibrated"], expected == "ok")
             self.assertEqual(detach.call_count, 8)
         self.assertEqual(self.manager.ground_alignment[0], "b")
         self.assertFalse(self.panel._manual_hold_check.isChecked())
 
-    def wait_until(self, condition):
-        deadline = time.monotonic() + 2.
+    def test_body_frame_agreement_across_independent_odometry_and_weak_view_rejection(self):
+        self.call("select_pair", PAIR)
+        path = Path(__file__).parent / "testdata/pointcloud/20261229-updates.npz"
+
+        async def attach(rid, callback):
+            key = f"{next(windows)}{int(rid == 'a')}"
+            x, y, z, yaw = data["pose" + key]
+            for points in ([[0., 0., 0.]], data["points" + key]):
+                self.emit(rid, callback, points, center=(x, y, z), yaw=yaw)
+
+        with (np.load(path) as data,
+              patch.multiple("mcp_fleet", _AUTO_CORRECTION_MIN_FRAMES=2, _AUTO_CORRECTION_CAPTURE_S=0),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=attach),
+              patch.object(self.manager, "_detach_lidar_preview")):
+            windows = iter((0, 0, 1, 1))
+            result = self.run_calibration(dict(**PAIR, follower_side="left"))
+            self.assertTrue(result["calibrated"], result)
+            report = result["calibration"]
+            self.assertEqual(report["side"], "left")
+            self.assertTrue(.55 < report["distance_m"] < .8)
+            self.assertLess(abs(report["slot"]["yaw_deg"]), 8)
+            self.assertLessEqual(report["position_delta_m"], .03)
+            self.assertLessEqual(report["yaw_delta_deg"], 1.5)
+            self.assertGreaterEqual(report["age_s"], 0)
+            saved = self.manager.ground_alignment
+            for second in (2, 3):
+                windows = iter((0, 0, second, second))
+                result = self.run_calibration()
+                self.assertFalse(result["calibrated"])
+                self.assertIsNone(result["calibration"])
+                self.assertIn("第 2 轮", result["last_task"]["message"])
+                self.assertIn("新增", result["last_task"]["message"])
+                self.assertEqual(saved, self.manager.ground_alignment)
+                with self.assertRaisesRegex(ToolError, "停用旧校准"):
+                    self.call("start_hold", PAIR)
+
+    def test_reject_motion_missing_heading_stale_and_replayed_frames(self):
+        self.call("select_pair", PAIR)
+
+        async def attach(rid, cb):
+            self.emit(rid, cb, [[0., 0., .1]])
+            self.emit(rid, cb, points, **options)
+
+        with (patch.multiple("mcp_fleet", _AUTO_CORRECTION_MIN_FRAMES=2,
+                             _AUTO_CORRECTION_MIN_POINTS=1, _AUTO_CORRECTION_CAPTURE_S=0),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=attach),
+              patch.object(self.manager, "_detach_lidar_preview") as detach,
+              patch("mcp_fleet.estimate_planar_preview") as solve):
+            for options in (dict(yaw=None), dict(yaw=math.radians(2)), dict(age=2),
+                            dict(frame="map"), dict(center=(.03, 0., .3)), {}):
+                points = [[.1 if options else 0., 0., .1]]
+                result = self.run_calibration()
+                self.assertIn("第 1 轮基准机", result["last_task"]["message"])
+                self.assertIn("新增 0 点", result["last_task"]["message"])
+            self.assertEqual(detach.await_count, 6)
+            solve.assert_not_called()
+
+    def test_side_check_and_cancel_disable_only_the_old_alignment(self):
+        self.calibrate()
+        original = self.manager.ground_alignment
+        with (patch.multiple("mcp_fleet", _AUTO_CORRECTION_MIN_FRAMES=2, _AUTO_CORRECTION_MIN_POINTS=1),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=self.capture),
+              patch.object(self.manager, "_detach_lidar_preview"),
+              patch("mcp_fleet.estimate_planar_preview") as solve):
+            for pose in ((0., -.7, 0., 0.), (-.96, .5, 0., .24), (0., .7, 0., .3)):
+                solve.return_value = PlanarPosePreview((pose,), reciprocal=True)
+                result = self.run_calibration(dict(**PAIR, follower_side="left"))
+                self.assertIn("同向横排", result["last_task"]["message"])
+                self.assertFalse(result["calibrated"])
+                self.assertEqual(self.manager.ground_alignment, original)
+            self.assertEqual(solve.call_count, 6)
+        self.calibrate()
+        self.assertTrue(self.call("fleet_status", {})["calibrated"])
+        with patch.object(self.manager, "_attach_lidar_preview"), patch.object(self.manager, "_detach_lidar_preview"):
+            self.call("calibrate_pair", PAIR)
+            self.call("stop", {})
+            with self.assertRaisesRegex(ToolError, "已取消"):
+                self.call("start_hold", PAIR)
+        self.assertTrue(self.manager.can_hold_manual_relative_position(["a", "b"]))
+        self.calibrate()
+        self.assertTrue(self.call("fleet_status", {})["calibrated"])
+
+    def capture_slot(self):
+        self.call("select_pair", PAIR)
+        pose = (.1, .85, 0., math.radians(6))
+        with (patch.multiple("mcp_fleet", _AUTO_CORRECTION_MIN_FRAMES=2, _AUTO_CORRECTION_MIN_POINTS=1),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=self.capture),
+              patch.object(self.manager, "_detach_lidar_preview"),
+              patch("mcp_fleet.estimate_planar_preview", return_value=PlanarPosePreview((pose,), reciprocal=True))):
+            result = self.run_calibration(dict(**PAIR, follower_side="left"))
+            self.assertTrue(result["calibrated"])
+
+    def test_start_compares_the_inverted_slot_when_reference_is_swapped(self):
+        self.capture_slot()
+        self.call("start_hold", {"reference_id": "a", "follower_id": "b"})
+        self.wait_until(lambda: self.call("fleet_status", {})["hold"] == "ready")
+        result = self.call("fleet_status", {})
+        self.assertEqual(result["side"], "right")
+        self.assertAlmostEqual(result["slot"]["yaw_deg"], -6)
+        self.assertEqual(set(result["pose_age_s"]), {"a", "b"})
+        self.assertTrue(all(0 <= age <= .30 for age in result["pose_age_s"].values()))
+        self.assertTrue(0 <= result["pose_skew_s"] <= .25)
+        self.assertEqual(result["calibration"]["side"], "left")
+        self.assertTrue(self.manager._manual_hold_state["mcp_control"])
+
+    def test_first_feedback_disagrees_with_capture_and_stops_without_motion(self):
+        self.capture_slot()
+        self.call("start_hold", PAIR)
+        self.offsets = {"a": -.11}
+        self.wait_until(lambda: self.call("fleet_status", {})["last_task"]["status"] == "failed")
+        status = self.call("fleet_status", {})
+        self.assertIn("首帧", status["calibration_error"])
+        self.assertFalse(status["calibrated"])
+        self.assertEqual(status["hold"], "off")
+        self.wait_until(lambda: self.manager._manual_hold_state is None)
+        for robot in self.manager.robots.values():
+            self.assertFalse(any(topic == RTC_TOPIC["WIRELESS_CONTROLLER"]
+                                 for topic, *_ in robot.conn.datachannel.pub_sub.published))
+
+    def test_avoidance_and_pose_required_before_every_motion_command(self):
+        self.calibrate()
+        self.avoidance.return_value = AvoidanceState(status="pending")
+        with self.assertRaisesRegex(ToolError, "避障"):
+            self.call("start_hold", PAIR)
+        self.avoidance.return_value = AvoidanceState(status="verified", actual=True)
+        self.start_hold()
+        for reason in ("avoidance", "recovery", "feedback"):
+            if reason == "avoidance":
+                check = patch.object(self.avoidance, "return_value", AvoidanceState(status="verified", actual=False))
+            elif reason == "recovery":
+                check = patch.object(self.manager.robots["a"], "needs_recovery", True)
+            else:
+                check = patch.object(self.manager, "manual_relative_slots", return_value=None)
+            with check:
+                status = self.call("fleet_status", {})
+                self.assertNotEqual(status["hold"], "ready")
+                for name, args in (("drive_hold", DRIVE), ("adjust_formation", ADJUST), ("straighten_pair", PAIR)):
+                    with self.assertRaises(ToolError):
+                        self.call(name, args)
+
+    def test_straighten_is_bounded_and_uses_current_positions_with_avoidance(self):
+        from formation_layout import FormationSlot
+        with self.assertRaises(ToolError):
+            self.call("straighten_pair", PAIR)
+        self.start_hold()
+        for slot in (FormationSlot(0., .799, 1.), FormationSlot(0., 1., -10.1)):
+            with patch.object(self.manager, "manual_relative_slots", return_value={"a": slot}):
+                with self.assertRaisesRegex(ToolError, "摆正"):
+                    self.call("straighten_pair", PAIR)
+        with patch.object(self.manager, "_apply_manual_formation_async",
+                          wraps=self.manager._apply_manual_formation_async) as apply:
+            self.assertEqual(self.call("straighten_pair", PAIR)["status"], "pending")
+            self.wait_until(lambda: self.call("fleet_status", {})["last_task"]["status"] == "ok")
+            apply.assert_awaited_once_with(self.manager._manual_hold_state,
+                                           {"mode": "straighten", "disable_avoidance": False})
+
+    def wait_until(self, condition, timeout=2.):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             for robot in self.manager.robots.values():
                 callback = robot.conn.datachannel.pub_sub.subscriptions.get(RTC_TOPIC["LIDAR_LOCALIZATION_ODOM"])
                 if callback:
                     callback({"header": {"frame_id": "odom"}, "pose": {"pose": {
-                        "position": {"x": 0., "y": 0., "z": 0.},
+                        "position": {"x": getattr(self, "offsets", {}).get(robot.id, 0.), "y": 0., "z": 0.},
                         "orientation": {"x": 0., "y": 0., "z": 0., "w": 1.},
                     }}})
             self.app.processEvents()

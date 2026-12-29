@@ -242,6 +242,7 @@ class LidarCaptureTests(unittest.TestCase):
         self.manager.stop_lidar_capture(self.robot.id).result(timeout=2)
 
         center = point_map.capture_metadata["last"]["robot_center"]
+        self.assertAlmostEqual(point_map.capture_metadata["last"]["pose"][3], pi / 2)
         self.assertAlmostEqual(center[0], 1.0)
         self.assertAlmostEqual(center[1], 2.0 - 0.28945)
         self.assertEqual(center[2], 0.5)

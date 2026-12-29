@@ -1,12 +1,13 @@
 import os
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication, QDialog
 
 from formation_dialog import FormationLayoutDialog
-from formation_layout import PRESET_GRID, FormationSlot
+from formation_layout import PRESET_COLUMN, PRESET_GRID, FormationSlot
 
 
 class FormationDialogTests(unittest.TestCase):
@@ -85,6 +86,24 @@ class FormationDialogTests(unittest.TestCase):
         self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
         self.assertEqual(dialog.mode, "straighten")
         self.assertIsNone(dialog.layout)
+
+    def test_column_pair_does_not_default_to_crossing_perpendicular_row(self):
+        dialog = FormationLayoutDialog(
+            ["a", "b"], {}, "a",
+            current_slots={"a": (0, 0, 0), "b": (.73, -.02, 3)})
+        self.assertEqual(dialog._preset_combo.currentData(), PRESET_COLUMN)
+        self.assertAlmostEqual(dialog._forward_boxes["b"].value(), .80)
+        self.assertAlmostEqual(dialog._left_boxes["b"].value(), 0.)
+
+    def test_layout_rejects_too_close_targets_even_between_followers(self):
+        dialog = FormationLayoutDialog(["a", "b", "c"], {}, "a")
+        self.assertGreaterEqual(dialog._spacing_spin.minimum(), .80)
+        with patch("formation_dialog.QMessageBox.warning") as warning:
+            for left in (-.79, -1.59):
+                dialog._left_boxes["b"].setValue(left)
+                dialog._accept_layout()
+                self.assertIsNone(dialog.layout)
+            self.assertEqual(warning.call_count, 2)
 
 
 if __name__ == "__main__":

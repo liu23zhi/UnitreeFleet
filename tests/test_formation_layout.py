@@ -72,6 +72,17 @@ class FormationLayoutTests(unittest.TestCase):
         self.assertEqual(slots["reference"], FormationSlot(0.0, 0.0, 0.0))
         self.assertEqual(slots["follower"], FormationSlot(1.0, -0.5, 25.0))
 
+    def test_invalid_telemetry_does_not_trigger_a_list_order_fallback(self):
+        with self.assertRaises(ValueError):
+            preset_slots(["a", "b"], "a", PRESET_ROW, .80, current_slots={"a": (0, 0, 0)})
+
+    def test_single_line_grid_preserves_current_side(self):
+        for columns, current, target in [(2, (-.07, .7, 4), (0., .8, 0.)),
+                                          (1, (.7, -.01, 4), (.8, 0., 0.))]:
+            slots = preset_slots(["a", "b"], "a", PRESET_GRID, .8, columns,
+                                 current_slots={"a": (0, 0, 0), "b": current})
+            self.assertEqual(slots["b"], FormationSlot(*target))
+
     def test_normalize_slots_rejects_missing_devices_and_nonzero_reference(self):
         with self.assertRaises(ValueError):
             normalize_slots(

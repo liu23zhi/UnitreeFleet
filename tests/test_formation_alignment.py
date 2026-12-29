@@ -61,8 +61,10 @@ class FormationAlignmentTests(unittest.TestCase):
         self.fail("formation telemetry subscriptions did not start")
 
     def _publish_pose(self, robot_id, x=0.0, y=0.0, yaw=0.0):
-        callback = self.robots[robot_id].conn.datachannel.pub_sub.subscriptions[
-            RTC_TOPIC["LIDAR_LOCALIZATION_ODOM"]]
+        callback = self.robots[robot_id].conn.datachannel.pub_sub.subscriptions.get(
+            RTC_TOPIC["LIDAR_LOCALIZATION_ODOM"])
+        if callback is None:  # The stop path already detached this topic.
+            return
         callback({"header": {"frame_id": "odom"}, "pose": {"pose": {
             "position": {"x": x, "y": y, "z": 0.0},
             "orientation": {
@@ -177,6 +179,108 @@ class FormationAlignmentTests(unittest.TestCase):
                 any(abs(value) > 1e-6 for value in move.values())
                 for move in self._moves("follower")
             ))
+
+    def _hold(self, *, mcp=False, follower=(0., 0., 0.)):
+        startup = self.manager.start_manual_relative_position_hold(
+            self.ids, "reference", mcp_control=mcp)
+        self._wait_for_subscriptions()
+        self._publish_pose("reference")
+        self._publish_pose("follower", *follower)
+        self.assertEqual(startup.result(timeout=2), "manual")
+        return self.manager._manual_hold_state
+
+    def test_straighten_has_no_translation_and_stops_on_drift(self):
+        initial = (0., 0., math.radians(7.))
+        self._hold(follower=initial)
+        self.manager.start_manual_formation(self.ids, straighten=True).result(1)
+        self.assertTrue(self._wait_until(lambda: bool(self._moves("follower")), follower=initial))
+        self.assertLess(self._moves("follower")[-1]["z"], 0)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(.06, 0., initial[2])))
+        self.assertFalse(any(cmd["x"] or cmd["y"] for cmd in self._moves("follower")))
+        self.assertEqual(self._moves("follower")[-1]["z"], 0)
+
+    def test_near_row_requires_outward_clearance_before_heading_alignment(self):
+        follower = (-.07, -.30, math.radians(4.))
+        self._hold(follower=follower)
+        self.manager.start_manual_formation(self.ids, straighten=True).result(1)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=follower))
+        self.assertFalse(self._moves("follower"))
+
+    def test_target_tolerance_cannot_end_adjustment_short_of_clearance(self):
+        start = (0., -.23, math.radians(7))
+        state = self._hold(follower=start)
+        layout = {"reference": (0., 0., 0.), "follower": (0., .80, 0.)}
+        self.manager.start_manual_formation(self.ids, layout=layout).result(1)
+        self.assertTrue(self._wait_until(lambda: bool(self._moves("follower")), follower=start))
+        self.assertGreater(self._moves("follower")[-1]["y"], 0.)
+        self.assertEqual(self._moves("follower")[-1]["z"], 0.)
+        self.assertIsNone(state["formation_result"])
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "aligned",
+                                         follower=(0., -.19, 0.)))
+
+    def test_remote_drive_limits_correction_and_stops_on_avoidance_loss(self):
+        with patch.object(self.manager, "avoidance_state",
+                          return_value=AvoidanceState(True, True, "verified")) as avoidance:
+            self._hold(mcp=True)
+            self.manager.update_manual_relative_position_input(self.ids, .2, 0., 0.).result(1)
+            self.assertTrue(self._wait_until(lambda: bool(self._moves("follower")),
+                                             follower=(0., .12, math.radians(12.))))
+            cmd = self._moves("follower")[-1]
+            self.assertGreater(math.hypot(cmd["x"], cmd["y"]), .10)
+            self.assertLessEqual(math.hypot(cmd["x"], cmd["y"]), .12 + 1e-9)
+            self.assertLessEqual(abs(cmd["z"]), math.radians(8.))
+            avoidance.return_value = AvoidanceState(False, False, "verified")
+            self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None))
+            for rid in self.ids:
+                self.assertEqual(self._moves(rid)[-1], {"x": 0., "y": 0., "z": 0.})
+
+    def test_skewed_feedback_blocks_slots_and_motion(self):
+        state = self._hold()
+        state["pose_times"]["follower"] -= .30
+        self.assertIsNone(self.manager.manual_relative_slots(self.ids))
+        with self.assertRaises(RuntimeError):
+            self.manager.start_manual_formation(self.ids, straighten=True).result(1)
+        self.assertFalse(self._moves("follower"))
+
+    def test_replayed_odometry_cannot_renew_a_remote_slot(self):
+        state = self._hold(mcp=True)
+        topic = RTC_TOPIC["LIDAR_LOCALIZATION_ODOM"]
+        callback = self.robots["follower"].conn.datachannel.pub_sub.subscriptions[topic]
+        stamp = {"sec": 456, "nanosec": 123456789}
+        packet = {"header": {"frame_id": "odom", "stamp": stamp},
+                  "pose": {"position": [0., 0., 0.], "yaw": 0.}}
+        callback(packet)
+        self.manager._submit(asyncio.sleep(0)).result(1)
+        original = state["pose_times"]["follower"]
+        for _ in range(8):
+            time.sleep(.045)
+            self._publish_pose("reference")
+            callback(packet)
+        self.manager._submit(asyncio.sleep(0)).result(1)
+        self.assertEqual(original, state["pose_times"]["follower"])
+        self.assertIsNone(self.manager.manual_relative_slots(self.ids))
+
+    def test_cancel_while_awaiting_avoidance_never_dispatches_a_stale_target(self):
+        entered, resume = threading.Event(), threading.Event()
+
+        async def delayed(*args, **kwargs):
+            entered.set()
+            await asyncio.to_thread(resume.wait, 2)
+            return set()
+
+        with patch.object(self.manager, "_set_formation_avoidance", side_effect=delayed):
+            state = self._hold()
+            layout = {"reference": (0., 0., 0.), "follower": (0., .80, 0.)}
+            self.manager.start_manual_formation(
+                self.ids, layout=layout, disable_avoidance=True).result(1)
+            self.assertTrue(entered.wait(1))
+            self.manager.cancel_manual_formation(self.ids).result(1)
+            resume.set()
+            time.sleep(.13)
+            self.assertIsNone(state["formation_spec"])
+            self.assertFalse(self._moves("follower"))
 
     def test_formation_temporarily_disables_and_restores_follower_avoidance(self):
         class Session:

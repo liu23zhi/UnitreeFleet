@@ -94,7 +94,7 @@ Choose **Edit preset** to rename a preset, edit robot connection details, or reo
 
 Open **MCP settings** in the bottom right. The server starts only when enabled. It defaults to loopback at `http://127.0.0.1:18765/mcp` with a bearer token. Choose a private IPv4 interface to allow clients on the same subnet. HTTP is unencrypted. If you disable authentication, every client that can reach the endpoint can use the enabled tools.
 
-Use `dance_catalog`, `dance_preview` and `dance_save` without connecting hardware. Saving replaces a compatible file with the same name in `choreo_auto/`. The [two-Go2 example](examples/双机呼应.json) includes the editable program under `mcp_program`. Playback and preset writes require enabling the session control option locally. Check the entire device order with `fleet_status` before `dance_play`. Use `dance_status` or `stop` to monitor or cancel. [All 19 tools and setup examples (Chinese)](docs/MCP.md).
+Use `dance_catalog`, `dance_preview` and `dance_save` without connecting hardware. Saving replaces a compatible file with the same name in `choreo_auto/`. The [two-Go2 example](examples/双机呼应.json) includes the editable program under `mcp_program`. Playback and preset writes require enabling the session control option locally. Check the entire device order with `fleet_status` before `dance_play`. Use `dance_status` or `stop` to monitor or cancel. [All 20 tools and setup examples (Chinese)](docs/MCP.md).
 
 ---
 

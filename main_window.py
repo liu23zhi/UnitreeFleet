@@ -1825,6 +1825,7 @@ class ControlPanel(QWidget):
         self._mapping_dialog: Optional[MappingDialog] = None
         self._pending_formation: Optional[str] = None
         self._manual_hold_future: Optional[Future] = None
+        self._layout_startup: Optional[Future] = None
         self._input_context = None
         self._pending_dance_resume = None
         self._dance_resume_timer = QTimer(self)
@@ -1931,6 +1932,9 @@ class ControlPanel(QWidget):
         logger.info("[三维建图] 已确认点云配准，参考设备=%s，设备数=%d",
                     name, len(transforms))
         self._log.append(tr("已确认点云校准，可用于主界面多机控制和编排。"))
+        if not self.isEnabled():
+            self._pending_formation = None
+            return
         if not self._mgr.can_hold_manual_relative_position(self._robot_ids):
             if self._pending_formation is not None:
                 self._manual_hold_status.setText(
@@ -2164,9 +2168,19 @@ class ControlPanel(QWidget):
         self._stop_manual_hold_movement(stop_joystick=enabled)
         if enabled:
             self._cancel_pending_dance_resume("hold_enabled")
-            self._manual_hold_future = self._mgr.start_manual_relative_position_hold(self._robot_ids)
+            try:
+                self._manual_hold_future = self._mgr.start_manual_relative_position_hold(self._robot_ids)
+            except Exception as exc:
+                logger.exception("主界面保持启动失败")
+                with QSignalBlocker(self._manual_hold_check):
+                    self._manual_hold_check.setChecked(False)
+                self._manual_hold_future = None
+                self._update_manual_hold_controls()
+                self._manual_hold_status.setText(tr("保持相对位置已停止：{error}", error=str(exc)))
+                return
             self._manual_hold_status.setText(tr("正在等待所有 Go2 的有效位姿反馈…"))
         else:
+            self._layout_startup = None
             self._mgr.cancel_relative_position_hold("manual")
             self._manual_hold_future = None
         self._update_manual_hold_controls()
@@ -2299,6 +2313,10 @@ class ControlPanel(QWidget):
 
     def _stop_manual_hold_or_formation(self):
         self.manual_control_requested.emit()
+        self._pending_formation = None
+        if self._layout_startup is not None:
+            self._manual_hold_check.setChecked(False)
+            return
         logger.info("主界面用户点击停止移动/队形 devices=%s hold_checked=%s",
                     self._robot_ids, self._manual_hold_check.isChecked())
         self._cancel_pending_dance_resume("user_stop")
@@ -2306,6 +2324,9 @@ class ControlPanel(QWidget):
         self._mgr.cancel_manual_formation(self._robot_ids)
 
     def _formation_reference(self):
+        state = self._mgr._manual_hold_state
+        if state is not None and tuple(state["robot_ids"]) == tuple(self._robot_ids):
+            return state["reference_id"]
         alignment = self._mgr.ground_alignment
         if alignment and alignment[0] in self._robot_ids:
             return alignment[0]
@@ -2343,31 +2364,65 @@ class ControlPanel(QWidget):
             self._robot_ids,
             self._mgr.can_hold_manual_relative_position(self._robot_ids),
             self._manual_hold_check.isChecked(), self._hold_is_starting())
-        if self._hold_is_starting():
+        if self._hold_is_starting() or self._layout_startup is not None:
             logger.info("主界面队形排布被阻止 reason=hold_starting")
             self._manual_hold_status.setText(tr("保持任务正在启动，请稍后再试"))
             return
         if not self._mgr.can_hold_manual_relative_position(self._robot_ids):
             self._queue_formation_after_calibration("layout")
             return
-        reference_id = self._formation_reference()
-        current_slots = self._mgr.manual_relative_slots(self._robot_ids)
-        logger.info(
-            "主界面打开队形排布对话框 reference=%s current_slots=%r",
-            reference_id, current_slots)
-        dialog = FormationLayoutDialog(
-            self._robot_ids, self._formation_names(), reference_id, self,
-            current_slots=current_slots)
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        logger.info(
-            "主界面队形排布对话框结果 accepted=%s mode=%s layout=%r",
-            accepted, getattr(dialog, "mode", None), getattr(dialog, "layout", None))
-        if not accepted:
+        if not self._manual_hold_check.isChecked():
+            # Calibration transforms alone do not tell us which side the
+            # follower is on. Start a stationary hold to get actual positions.
+            self._manual_hold_check.setChecked(True)
+            self._layout_startup = self._manual_hold_future
+            if self._layout_startup is not None:
+                self._manual_hold_status.setText(tr("正在读取当前站位，收到位姿后打开队形排布…"))
             return
-        if dialog.mode == "straighten":
-            self._start_manual_formation(straighten=True)
-        else:
-            self._start_manual_formation(layout=dialog.layout)
+        self._edit_current_formation(temporary=False)
+
+    def _edit_current_formation(self, *, temporary):
+        ids = list(self._robot_ids)
+        hold = self._mgr._manual_hold_state
+        stale = tr("当前站位不可用或已变化，请等待位姿稳定后重新打开队形排布。")
+
+        def cancel(message=None):
+            # Never release a previously active hold or a replacement session.
+            if temporary and self._mgr._manual_hold_state is hold and ids == self._robot_ids:
+                self._manual_hold_check.setChecked(False)
+            if message:
+                self._manual_hold_status.setText(message)
+
+        if not self.isEnabled() or hold is None:
+            return cancel(stale)
+        if hold["moving"] or hold["formation_spec"] is not None:
+            return cancel(tr("请先停止当前移动或队形调整。"))
+        reference_id = self._formation_reference()
+        slots = self._mgr.manual_relative_slots(ids, reference_id)
+        if slots is None:
+            return cancel(stale)
+        try:
+            dialog = FormationLayoutDialog(
+                ids, self._formation_names(), reference_id, self, current_slots=slots)
+        except ValueError:
+            return cancel(stale)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return cancel()
+        # Qt keeps delivering disconnect, calibration and stop events while
+        # the editor is open. A stale preview must not start another hold.
+        if (not self.isEnabled() or ids != self._robot_ids or self._mgr._manual_hold_state is not hold
+                or not self._manual_hold_check.isChecked() or hold["moving"]
+                or hold["formation_spec"] is not None):
+            return cancel(stale)
+        current = self._mgr.manual_relative_slots(ids, reference_id)
+        if current is None or current.keys() != slots.keys() or any(
+                math.hypot(current[rid].forward_m - slot.forward_m,
+                           current[rid].left_m - slot.left_m) > .05
+                or abs(math.remainder(current[rid].yaw_deg - slot.yaw_deg, 360)) > 3.
+                for rid, slot in slots.items()):
+            return cancel(stale)
+        if not self._start_manual_formation(layout=dialog.layout, straighten=dialog.mode == "straighten"):
+            cancel(self._manual_hold_status.text())
 
     def _auto_straighten(self):
         logger.info(
@@ -2376,15 +2431,18 @@ class ControlPanel(QWidget):
             self._robot_ids,
             self._mgr.can_hold_manual_relative_position(self._robot_ids),
             self._manual_hold_check.isChecked(), self._hold_is_starting())
-        if self._hold_is_starting():
+        if self._hold_is_starting() or self._layout_startup is not None:
             logger.info("主界面自动摆正被阻止 reason=hold_starting")
             self._manual_hold_status.setText(tr("保持任务正在启动，请稍后再试"))
             return
+        ids = list(self._robot_ids)
+        hold = self._mgr._manual_hold_state
+        connections = [getattr(self._mgr.get_robot(rid), "conn", None) for rid in ids]
         reply = QMessageBox.question(
             self, tr("自动摆正"),
             tr("将保持当前相对站位，把所有设备朝向对齐到基准设备。\n"
                "若尚未校准，会先打开点云校准；确认校准后自动继续。\n"
-               "调整期间 Go2 避障保持开启；请确认设备与目标路线周围没有障碍。\n"
+               "调整期间不会自动关闭避障。请确认设备与目标路线周围没有障碍。\n"
                "机器人会以低速自动移动，确定继续吗？"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -2392,48 +2450,38 @@ class ControlPanel(QWidget):
         logger.info("主界面自动摆正确认 reply=%s", reply.name if hasattr(reply, "name") else reply)
         if reply != QMessageBox.StandardButton.Yes:
             return
+        if (not self.isEnabled() or self._robot_ids != ids or self._mgr._manual_hold_state is not hold
+                or any(conn is None or not (robot := self._mgr.get_robot(rid)) or robot.conn is not conn
+                       or robot.status != STATUS_CONNECTED for rid, conn in zip(ids, connections))):
+            self._manual_hold_status.setText(tr(
+                "当前站位不可用或已变化，请等待位姿稳定后重新打开队形排布。"))
+            return
         if self._mgr.can_hold_manual_relative_position(self._robot_ids):
             self._start_manual_formation(straighten=True)
         else:
             self._queue_formation_after_calibration("straighten")
 
-    def _layout_needs_avoidance_off(self, layout):
-        if not layout:
+    def _start_manual_formation(self, *, layout=None, straighten=False) -> bool:
+        if not self.isEnabled():
             return False
-        reference = self._formation_reference()
-        for rid, slot in layout.items():
-            if rid == reference:
-                continue
-            if hasattr(slot, "forward_m"):
-                forward, left = slot.forward_m, slot.left_m
-            else:
-                forward, left = slot[0], slot[1]
-            if math.hypot(forward, left) < 1.05:
-                return True
-        return False
-
-    def _start_manual_formation(self, *, layout=None, straighten=False,
-                                disable_avoidance=None):
         self.manual_control_requested.emit()
         self._cancel_pending_dance_resume("formation_request")
-        if disable_avoidance is None:
-            disable_avoidance = self._layout_needs_avoidance_off(layout)
         logger.info(
-            "主界面开始队形请求 mode=%s layout=%r disable_avoidance=%s devices=%s reference=%s "
+            "主界面开始队形请求 mode=%s layout=%r devices=%s reference=%s "
             "calibrated=%s hold_checked=%s hold_future_pending=%s",
-            "straighten" if straighten else "layout", layout, disable_avoidance,
+            "straighten" if straighten else "layout", layout,
             self._robot_ids, self._formation_reference(),
             self._mgr.can_hold_manual_relative_position(self._robot_ids),
             self._manual_hold_check.isChecked(), self._hold_is_starting())
         if self._hold_is_starting():
             logger.info("主界面队形请求被阻止 reason=hold_starting")
             self._manual_hold_status.setText(tr("保持任务正在启动，请稍后再试"))
-            return
+            return False
         if not self._mgr.can_hold_manual_relative_position(self._robot_ids):
             logger.warning("主界面队形请求被阻止 reason=not_calibrated devices=%s",
                            self._robot_ids)
             self._manual_hold_status.setText(tr("请先校准当前选中的所有 Go2"))
-            return
+            return False
         self._stop_manual_hold_movement(stop_joystick=True)
         was_checked = self._manual_hold_check.isChecked()
         if not was_checked:
@@ -2442,7 +2490,7 @@ class ControlPanel(QWidget):
         try:
             self._manual_hold_future = self._mgr.start_manual_formation(
                 self._robot_ids, layout=layout, straighten=straighten,
-                disable_avoidance=disable_avoidance)
+                disable_avoidance=False)
         except Exception as exc:
             logger.exception(
                 "主界面队形请求提交失败 mode=%s devices=%s",
@@ -2451,13 +2499,14 @@ class ControlPanel(QWidget):
                 with QSignalBlocker(self._manual_hold_check):
                     self._manual_hold_check.setChecked(False)
             self._manual_hold_status.setText(tr("自动摆正未开始：{error}", error=str(exc)))
-            return
+            return False
         logger.info(
             "主界面队形请求已提交 mode=%s devices=%s future=%r",
             "straighten" if straighten else "layout", self._robot_ids,
             self._manual_hold_future)
         self._manual_hold_status.setText(tr("正在准备自动摆正…"))
         self._update_manual_hold_controls()
+        return True
 
     # ── 公开 API ──
 
@@ -2591,9 +2640,13 @@ class ControlPanel(QWidget):
                     self._on_manual_hold_failed("manual", str(exc))
                     return
                 logger.info("主界面保持/队形启动任务完成 result=%r", result)
-                self._manual_hold_future = None
+                open_layout = self._layout_startup is self._manual_hold_future
+                self._manual_hold_future = self._layout_startup = None
                 # Require a fresh press after the initial telemetry handshake.
                 self._stop_manual_hold_movement()
+                if open_layout:
+                    self._edit_current_formation(temporary=True)
+                    return
             if self._input_context is not None:
                 self._mgr.update_manual_relative_position_input(
                     self._robot_ids, self._lx, self._ly, self._rx, context=self._input_context)
@@ -2624,6 +2677,8 @@ class ControlPanel(QWidget):
         Go2 部分安全，立即执行；G1 急停是切阻尼，走跑中被打断会直接摔倒，风险和
         Go2 不是一个量级，弹二次确认，用户确认后才对 G1 发。
         """
+        self._pending_formation = None
+        self._cancel_pending_dance_resume("emergency_stop")
         self._lx = self._ly = self._rx = self._ry = 0.0
         self._zero_send_count = 0
         self._manual_hold_check.setChecked(False)
@@ -2659,6 +2714,9 @@ class ControlPanel(QWidget):
         self._update_live_preview()
         if not self._mgr.can_hold_manual_relative_position(self._robot_ids):
             self._manual_hold_check.setChecked(False)
+        if status != STATUS_CONNECTED:
+            self._pending_formation = None
+            self._cancel_pending_dance_resume("status_changed")
         self._update_manual_hold_controls()
         if robot_id == self._precision_robot_id and status != STATUS_CONNECTED:
             self._cancel_precision_move()

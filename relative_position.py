@@ -106,8 +106,10 @@ def formation_safe_target(current_pose: Sequence[float], reference_pose: Sequenc
             or not math.isfinite(margin_m) or margin_m < 0
             or not math.isfinite(angle_step_rad) or angle_step_rad <= 0):
         raise ValueError("formation route parameters must be finite and positive")
-    if math.dist(current[:2], final[:2]) <= 0.05:
-        # Straighten: position is already effectively at the target.
+    if (math.dist(current[:2], final[:2]) <= 0.05
+            and math.dist(current[:2], reference[:2]) >= clearance_m):
+        # Do not let the arrival tolerance stop an outward correction short
+        # of the layout's minimum centre clearance.
         return final
 
     cosine, sine = math.cos(reference[2]), math.sin(reference[2])

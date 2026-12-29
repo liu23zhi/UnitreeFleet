@@ -11,8 +11,10 @@ from backend import (
     _AUTO_CORRECTION_CAPTURE_S,
     _AUTO_CORRECTION_MIN_FRAMES,
     _AUTO_CORRECTION_MIN_POINTS,
+    _AUTO_CORRECTION_MIN_SEPARATION_M,
     _FORMATION_CRUISE_SPEED_MPS,
     _FORMATION_MIN_CENTER_CLEARANCE_M,
+    _LIDAR_POSE_MAX_AGE_S,
     ROBOT_TYPE_G1,
     ROBOT_TYPE_GO2,
     STATUS_CONNECTED,
@@ -20,78 +22,137 @@ from backend import (
     STATUS_ERROR,
 )
 from fleet_mcp import ToolError, validate
+from formation_layout import FormationSlot
 from i18n import tr
 from lidar_mapping import PointCloudMap, estimate_planar_preview, transform_points
+from relative_position import estimate_ground_pose
 
 
-async def _calibrate(manager, pair, tickets):
+def _relative_slot(anchor, heading, center, yaw):
+    x, y = center[0] - anchor[0], center[1] - anchor[1]
+    c, s = math.cos(heading), math.sin(heading)
+    return FormationSlot(float(c * x + s * y), float(-s * x + c * y),
+                         math.degrees(math.remainder(yaw - heading, math.tau)))
+
+
+def _slot_details(slot):
+    return dict(slot=asdict(slot), distance_m=math.hypot(slot.forward_m, slot.left_m),
+                side="left" if slot.left_m > .03 else "right" if slot.left_m < -.03 else "center")
+
+
+def _avoiding(manager, ids):
+    return all((avoid := manager.avoidance_state(rid)).status == "verified" and avoid.actual is True
+               for rid in ids)
+
+
+def _slot_difference(a, b):
+    return (math.hypot(a.forward_m - b.forward_m, a.left_m - b.left_m),
+            abs(math.remainder(a.yaw_deg - b.yaw_deg, 360)))
+
+
+async def _calibrate(manager, pair, tickets, follower_side=None):
     """Use two disjoint stationary windows and the unattended, reciprocal solver only."""
     reference, follower = pair
-    frames, centers, headings = {}, {}, {}
+    frames = {}
 
     async def sample(rid):
+        stage = f"第 {window} 轮" + ("基准机" if rid == reference else "跟随机")
         cloud = PointCloudMap.full_resolution()
         start = time.monotonic()
-        count = 0
+        samples = []
         unstable = False
+        initial_count = 0
 
         def collect(points, meta):
-            nonlocal count, unstable
+            nonlocal unstable, initial_count
+            received = meta.received_monotonic
+            capture = meta.captured_monotonic if meta.captured_monotonic is not None else received
             if (meta.connection is not tickets[rid].connection
                     or meta.frame_id not in {"odom", "world", "map"}
-                    or (meta.captured_monotonic is not None and meta.captured_monotonic < start)
-                    or meta.robot_center is None):
+                    or not start <= capture <= received
+                    or not 0 <= time.monotonic() - capture <= _LIDAR_POSE_MAX_AGE_S
+                    or (samples and capture <= samples[-1][0])
+                    or meta.robot_center is None or meta.pose is None):
                 return
-            center = meta.robot_center
-            if not all(math.isfinite(v) for v in center):
+            center, yaw = meta.robot_center, meta.pose[3]
+            if not all(math.isfinite(v) for v in (*center, yaw)):
                 return
+            # Odometry axes can drift between windows. Detect transient motion
+            # within this window, then compare the two independent body-frame fits.
             if (frames.setdefault(rid, meta.frame_id) != meta.frame_id
-                    or math.dist(centers.setdefault(rid, center)[:2], center[:2]) > .02):
+                    or (samples and (math.dist(center[:2], samples[0][1][:2]) > .02
+                                     or abs(math.remainder(yaw - samples[0][2], math.tau))
+                                     > math.radians(1.5)))):
                 unstable = True
                 return
-            if meta.pose is not None:
-                yaw = meta.pose[3]
-                if not math.isfinite(yaw) or abs(math.remainder(
-                        yaw - headings.setdefault(rid, yaw), math.tau)) > math.radians(1.5):
-                    unstable = True
-                    return
             cloud.add_frame(points)
-            count += 1
+            if not samples:
+                initial_count = cloud.point_count
+            samples.append((capture, center, yaw))
 
-        await manager._attach_lidar_preview(rid, collect)
+        try:
+            await manager._attach_lidar_preview(rid, collect)
+        except Exception:
+            raise ToolError(f"{stage}：点云订阅失败，未采到有效帧") from None
         try:
             deadline = time.monotonic() + _AUTO_CORRECTION_CAPTURE_S
-            while count < _AUTO_CORRECTION_MIN_FRAMES or cloud.point_count < _AUTO_CORRECTION_MIN_POINTS:
-                if unstable or time.monotonic() >= deadline:
-                    raise ToolError("缺少稳定的新点云，请保持双机静止并确认雷达定位正常")
+            while True:
+                additions = cloud.point_count - initial_count
+                summary = f"{stage}（有效 {len(samples)} 帧，新增 {additions} 点）"
+                if unstable:
+                    raise ToolError(summary + "：采集时设备移动或坐标系已变化")
                 if not manager.motion_context_current(tickets):
-                    raise ToolError("设备或控制任务已变化")
+                    raise ToolError(summary + "：设备或控制任务已变化")
+                now = time.monotonic()
+                # Let sparse views accumulate for the whole capture budget.
+                # The solver requires at least 30 raised cells and checks coverage.
+                enough = additions >= _AUTO_CORRECTION_MIN_POINTS or (now >= deadline and additions >= 30)
+                if len(samples) >= _AUTO_CORRECTION_MIN_FRAMES and enough:
+                    if now - samples[-1][0] > _LIDAR_POSE_MAX_AGE_S:
+                        raise ToolError(summary + "：最新点云已过期")
+                    _, center, yaw = samples[-1]
+                    return cloud.recent_points(), center, yaw, summary
+                if now >= deadline:
+                    raise ToolError(summary + "：缺少带有效朝向的稳定新增点云")
                 await asyncio.sleep(.05)
-            if unstable:
-                raise ToolError("采集时设备移动或坐标系已变化")
-            return cloud.recent_points()
         finally:
             await manager._detach_lidar_preview(rid, collect)
 
-    previous = None
-    for _ in range(2):
-        target = await sample(reference)
-        source = await sample(follower)
+    observations = []
+    for window in (1, 2):
+        target, anchor, heading, ref_stats = await sample(reference)
+        source, center, yaw, follow_stats = await sample(follower)
+        details = f"{ref_stats}，{follow_stats}"
         preview = await asyncio.to_thread(
-            estimate_planar_preview, robot_centers=(centers[follower], centers[reference]),
+            estimate_planar_preview, robot_centers=(center, anchor),
             recent_points=(source, target))
         if not preview.reciprocal or preview.provisional or len(preview.poses) != 1:
-            raise ToolError("新增点云未通过双向唯一性校验")
+            kind, _, diagnosis = preview.reason.partition(":")
+            if kind != "insufficient_recent_structure" or not diagnosis:
+                diagnosis = "新增点云未通过双向唯一性校验"
+            raise ToolError(details + "：" + diagnosis)
         pose = preview.poses[0]
         if not all(math.isfinite(v) for v in pose):
-            raise ToolError("配准结果无效")
-        position = transform_points([centers[follower]], pose)[0, :2]
-        if previous is not None and (
-                math.dist(position, previous[0]) > .03
-                or abs(math.remainder(pose[3] - previous[1], math.tau)) > math.radians(1.5)):
-            raise ToolError("两次独立配准结果不一致")
-        previous = position, pose[3]
-    return {reference: (0., 0., 0., 0.), follower: pose}, frames
+            raise ToolError(details + "：配准结果无效")
+        slot = _relative_slot(anchor, heading, transform_points([center], pose)[0], yaw + pose[3])
+        if math.hypot(slot.forward_m, slot.left_m) < _AUTO_CORRECTION_MIN_SEPARATION_M:
+            raise ToolError(details + "：配准得到的两机中心过近，请核对站位")
+        observations.append((slot, details))
+    (first, _), (slot, details) = observations
+    shift, angle = _slot_difference(first, slot)
+    if shift > .03 or angle > 1.5:
+        raise ToolError(f"{details}：两轮位置差 {shift:.3f} m，朝向差 {angle:.2f}°，未通过复核")
+    # The operator's observation is a final cross-check only. It must not
+    # generate, rank or promote a candidate from an otherwise ambiguous fit.
+    if follower_side:
+        direction = 1 if follower_side == "left" else -1
+        for measured, stats in observations:
+            if measured.left_m * direction <= abs(measured.forward_m) or abs(measured.yaw_deg) > 15:
+                raise ToolError(f"{stats}：与现场同向横排（{follower_side}）不符，前 {measured.forward_m:.3f} m，"
+                                f"左 {measured.left_m:.3f} m，偏航 {measured.yaw_deg:.2f}°")
+    report = dict(reference_id=reference, follower_id=follower, **_slot_details(slot),
+                  position_delta_m=shift, yaw_delta_deg=angle)
+    return {reference: (0., 0., 0., 0.), follower: pose}, frames, report
 
 
 async def _drive(manager, state, axes, deadline):
@@ -100,7 +161,9 @@ async def _drive(manager, state, axes, deadline):
     tickets = state["motion_tickets"]
     try:
         while (remaining := deadline - time.monotonic()) > 0:
-            if (manager._manual_hold_state is not state or not manager.motion_context_current(tickets)
+            if (manager._manual_hold_state is not state or not state.get("mcp_control")
+                    or not manager.motion_context_current(tickets) or not _avoiding(manager, ids)
+                    or not manager.manual_relative_slots(ids, state["reference_id"])
                     or state.get("pose_gap") or state.get("formation_spec")):
                 raise ToolError("保持已变化，已停止移动请求")
             await manager._update_manual_hold_input(ids, axes, time.monotonic(), state, tickets)
@@ -116,6 +179,9 @@ class FleetControl:
         self.panel = window._control_panel
         self.devices = window._list_panel
         self.pair = self.job = self.calibration = self.last_task = None
+        self._last_calibration = self._blocked_alignment = None
+        self._calibration_ids = None
+        self._calibration_error = ""
         self.timer = QTimer(window)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self._poll)
@@ -157,6 +223,50 @@ class FleetControl:
         self.timer.start()
         return self._record(name, "pending")
 
+    def _calibration_problem(self, ids):
+        # The GUI can still inspect the old alignment after a failed refresh.
+        # Only a newly installed calibration (different identity) unlocks MCP.
+        alignment = self.manager._manual_hold_calibration(ids)
+        if ((alignment is not None and alignment is self._blocked_alignment)
+                or (alignment is None and self._calibration_ids == set(ids))):
+            return self._calibration_error
+        return ""
+
+    def _measurement(self, ids):
+        if self._last_calibration is not None:
+            alignment, stamp, report = self._last_calibration
+            if alignment is not None and self.manager._manual_hold_calibration(ids) is alignment:
+                return dict(report, age_s=round(time.monotonic() - stamp, 3))
+        return None
+
+    def _verify_start(self):
+        ref, follower = self.pair
+        ids = self.devices._selected_ids()
+        report = self._measurement(ids)
+        if report is None:
+            return  # Operator supplied a new local calibration.
+        state = self.manager._manual_hold_state
+        slots = self.manager.manual_relative_slots(ids, ref)
+        if not slots or not state or not state.get("mcp_control"):
+            raise ToolError("保持启动时未获得新鲜双机位姿")
+        expected = FormationSlot(**report["slot"])
+        if ref != report["reference_id"]:
+            # Invert the full planar transform when swapping leader/follower.
+            expected = _relative_slot((expected.forward_m, expected.left_m), math.radians(expected.yaw_deg),
+                                      (0., 0.), 0.)
+        # A delayed UI poll must not miss a pose jump during the handshake.
+        leader, other = [estimate_ground_pose(state["markers"][rid], (0., 0., 0.),
+                                              state["initial_poses"][rid]) for rid in self.pair]
+        initial = _relative_slot(leader, leader[2], other, other[2])
+        for phase, observed in (("首帧", initial), ("当前位姿", slots[follower])):
+            shift, angle = _slot_difference(expected, observed)
+            if shift > .05 or angle > 2:
+                self._blocked_alignment = state["calibration"]
+                self._last_calibration = None
+                self._calibration_error = (f"保持{phase}与点云校准不一致，位置差 {shift:.3f} m，"
+                                           f"朝向差 {angle:.2f}°，请重新校准")
+                raise ToolError(self._calibration_error)
+
     def _poll(self):
         if self.job is None or not self.job.done():
             return
@@ -164,21 +274,30 @@ class FleetControl:
         try:
             result = self.job.result()
             if name == "calibrate_pair":
-                pair, tickets = self.calibration
+                pair, tickets, original = self.calibration
+                transforms, frames, report = result
                 if (self._local_active() or self.panel._manual_hold_check.isChecked()
+                        or self.manager._manual_hold_calibration(pair) is not original
                         or not self.manager.motion_context_current(tickets)
                         or not self.manager.set_ground_alignment(
-                            pair[0], *result, connections={r: t.connection for r, t in tickets.items()})):
+                            pair[0], transforms, frames, connections={r: t.connection for r, t in tickets.items()})):
                     raise ToolError("设备或控制任务已变化，未应用校准")
-            if name == "adjust_formation":
+                self._last_calibration = self.manager._manual_hold_calibration(pair), time.monotonic(), report
+                self._blocked_alignment = None
+                self._calibration_error = ""
+            if name == "start_hold":
+                self._verify_start()
+            if name in ("adjust_formation", "straighten_pair"):
                 state = self.manager._manual_hold_state
-                if state and state["formation_spec"] is not None:
+                if state and state.get("mcp_control") and state["formation_spec"] is not None:
                     return
-                if not state or state["formation_result"] != "aligned":
+                if not state or not state.get("mcp_control") or state["formation_result"] != "aligned":
                     raise ToolError("排布未完成，请检查设备和站位")
             self._record(name, "ok")
         except Exception as exc:
             message = str(exc) if isinstance(exc, ToolError) else "任务失败，请检查应用日志"
+            if name == "calibrate_pair":
+                self._calibration_error = message + "。MCP 已停用旧校准，请重新校准"
             self._record(name, "failed", message)
         self.job = self.calibration = None
         self.timer.stop()
@@ -189,6 +308,8 @@ class FleetControl:
     def take_over(self):
         """Local joystick or layout input takes ownership of the existing hold."""
         if self.job is not None:
+            if self.calibration:
+                self._calibration_error = "校准已取消，MCP 已停用旧校准，请重新校准"
             self._record(self.last_task["name"], "cancelled")
             self.job.cancel()
             self.job = self.calibration = None
@@ -204,6 +325,30 @@ class FleetControl:
             self.panel._manual_hold_check.setChecked(False)
         return self._record("stop", "requested", "已撤销 MCP 任务，需现场确认停稳")
 
+    def _hold(self, ids):
+        ref, follower = self.pair
+        state = self.manager._manual_hold_state
+        if self.panel._manual_hold_future is not None:
+            return "starting", state, None
+        if (not state or not state.get("mcp_control") or state["reference_id"] != ref
+                or set(ids) != set(self.pair) or not self.panel._manual_hold_check.isChecked()
+                or not self.manager.motion_context_current(state["motion_tickets"])):
+            return "blocked", state, None
+        slots = self.manager.manual_relative_slots(ids, ref)
+        if not slots or state.get("pose_gap"):
+            return "reacquiring", state, None
+        slot = slots[follower]
+        if self.job:
+            activity = {"drive_hold": "driving", "start_hold": "starting"}
+            return activity.get(self.last_task["name"], "adjusting"), state, slot
+        if (self._local_active() or state.get("formation_spec") or state.get("paused")
+                or state.get("input") or state.get("moving") or not _avoiding(self.manager, ids)
+                or any(r.needs_recovery for r in state["robots"])
+                or any(pub.channel.readyState != "open" for pub in state["pubs"].values())
+                or self._calibration_problem(ids)):
+            return "blocked", state, slot
+        return "ready", state, slot
+
     def _status(self):
         manager = self.manager
         robots = []
@@ -215,20 +360,24 @@ class FleetControl:
                                motion_owner=manager.motion_status(robot.id).owner))
         selected = self.devices._selected_ids()
         hold = "local" if self.panel._manual_hold_check.isChecked() else "off"
+        problem = self._calibration_problem(selected)
         status = dict(robots=robots, selected_ids=selected,
                       presets=[cfg.get("name") for cfg in self.window._config.get_saved_configs()],
-                      calibrated=manager.can_hold_manual_relative_position(selected),
+                      calibrated=not problem and manager.can_hold_manual_relative_position(selected),
+                      calibration=self._measurement(selected), calibration_error=problem,
                       driving=bool(self.job and self.last_task["name"] == "drive_hold"),
                       last_task=self.last_task)
         if self.pair:
             ref, follower = self.pair
-            slots = manager.manual_relative_slots(selected, ref)
-            status.update(reference_id=ref, follower_id=follower,
-                          slot=asdict(slots[follower]) if slots else None)
-            state = manager._manual_hold_state
-            ready = (slots and self.panel._manual_hold_future is None and state
-                     and manager.motion_context_current(state["motion_tickets"]))
-            hold = "ready" if ready else "starting"
+            hold, state, slot = self._hold(selected)
+            status.update(reference_id=ref, follower_id=follower, slot=None)
+            if slot is not None:
+                status.update(_slot_details(slot))
+            if state and state.get("mcp_control") and set(state["robot_ids"]) == set(self.pair):
+                times = dict(state["pose_times"])
+                now = manager._loop.time()
+                status.update(pose_age_s={rid: round(now - times[rid], 3) for rid in self.pair},
+                              pose_skew_s=round(abs(times[ref] - times[follower]), 3))
         status["hold"] = hold
         return status
 
@@ -280,7 +429,7 @@ class FleetControl:
             self.ensure_idle()
             return self._connect(args["name_in_app"])
         if name not in {"select_pair", "refresh_avoidance", "calibrate_pair",
-                        "start_hold", "drive_hold", "adjust_formation"}:
+                        "start_hold", "drive_hold", "adjust_formation", "straighten_pair"}:
             raise ToolError("未知机群工具")
         pair = ref, follower = args["reference_id"], args["follower_id"]
         manager, panel = self.manager, self.panel
@@ -306,12 +455,23 @@ class FleetControl:
             self.ensure_idle()
             if name == "calibrate_pair":
                 tickets = manager.capture_motion_context(pair)
-                self.calibration = pair, tickets
-                return self._watch(name, manager._submit(_calibrate(manager, pair, tickets)))
+                original = manager._manual_hold_calibration(ids)
+                self.calibration = pair, tickets, original
+                self._calibration_ids = set(ids)
+                if original is not None:
+                    self._blocked_alignment = original
+                    self._last_calibration = None
+                self._calibration_error = "双机校准中，MCP 已停用旧校准"
+                return self._watch(name, manager._submit(_calibrate(
+                    manager, pair, tickets, args.get("follower_side"))))
+            if problem := self._calibration_problem(ids):
+                raise ToolError(problem)
             if not manager.can_hold_manual_relative_position(ids):
                 raise ToolError("请先校准当前双机")
+            if not _avoiding(manager, ids):
+                raise ToolError("请先确认两机避障已开启，并刷新避障状态")
             panel._input_context = None
-            panel._manual_hold_future = manager.start_manual_relative_position_hold(ids, ref)
+            panel._manual_hold_future = manager.start_manual_relative_position_hold(ids, ref, mcp_control=True)
             self.pair = pair
             with QSignalBlocker(panel._manual_hold_check):
                 panel._manual_hold_check.setChecked(True)
@@ -319,11 +479,12 @@ class FleetControl:
             panel._manual_hold_status.setText(tr("MCP 正在等待双机位姿…"))
             return self._watch(name, panel._manual_hold_future)
 
-        state = manager._manual_hold_state
-        slots = manager.manual_relative_slots(ids, ref)
-        if (pair != self.pair or self.job or self._local_active() or panel._manual_hold_future is not None
-                or not slots or not state or state.get("formation_spec")
-                or not manager.motion_context_current(state["motion_tickets"])):
+        if pair != self.pair:
+            raise ToolError("需要由 MCP 保持的同一对设备")
+        if not _avoiding(manager, ids):
+            raise ToolError("请先确认两机避障已开启，并刷新避障状态")
+        mode, state, current = self._hold(ids)
+        if mode != "ready":
             raise ToolError("需要空闲且就绪的 MCP 保持")
         if name == "drive_hold":
             x, y = args["forward_mps"], args["left_mps"]
@@ -332,14 +493,18 @@ class FleetControl:
             axes = -y / _FORMATION_CRUISE_SPEED_MPS, x / _FORMATION_CRUISE_SPEED_MPS, 0.
             deadline = time.monotonic() + args["duration_ms"] / 1000
             return self._watch(name, manager._submit(_drive(manager, state, axes, deadline)))
-        x, y, yaw = args["forward_m"], args["left_m"], args["yaw_deg"]
-        current = slots[follower]
-        if (math.hypot(x, y) < _FORMATION_MIN_CENTER_CLEARANCE_M
-                or math.hypot(x - current.forward_m, y - current.left_m) > .20 + 1e-9
-                or abs(math.remainder(yaw - current.yaw_deg, 360)) > 10):
-            raise ToolError("调整上限 20 cm、10°，且目标间距至少 80 cm")
+        if name == "straighten_pair":
+            if (math.hypot(current.forward_m, current.left_m) < _FORMATION_MIN_CENTER_CLEARANCE_M
+                    or abs(current.yaw_deg) > 10):
+                raise ToolError("摆正要求当前中心间距至少 80 cm，偏航差不超过 10°")
+            spec = dict(mode="straighten", disable_avoidance=False)
+        else:
+            x, y, yaw = args["forward_m"], args["left_m"], args["yaw_deg"]
+            shift, angle = _slot_difference(FormationSlot(x, y, yaw), current)
+            if math.hypot(x, y) < _FORMATION_MIN_CENTER_CLEARANCE_M or shift > .20 + 1e-9 or angle > 10:
+                raise ToolError("调整上限 20 cm、10°，且目标间距至少 80 cm")
+            spec = dict(mode="layout", slots={ref: (0., 0., 0.), follower: (x, y, yaw)},
+                        disable_avoidance=False)
         # Bind to this exact hold. start_manual_formation would start a new hold
         # if the original one ended between the pose check and submission.
-        spec = dict(mode="layout", slots={ref: (0., 0., 0.), follower: (x, y, yaw)},
-                    disable_avoidance=False)
         return self._watch(name, manager._submit(manager._apply_manual_formation_async(state, spec)))
