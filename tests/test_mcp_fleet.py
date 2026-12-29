@@ -24,7 +24,7 @@ from backend import (
     RobotInfo,
     RobotManager,
 )
-from fleet_mcp import ToolError
+from fleet_mcp import ToolError, validate
 from go2_avoidance import AvoidanceState
 from lidar_mapping import PlanarPosePreview
 from main_window import ControlPanel, LogPanel, RobotListPanel
@@ -194,6 +194,53 @@ class FleetControlTests(unittest.TestCase):
                 self.assertIn("新增 0 点", result["last_task"]["message"])
             self.assertEqual(detach.await_count, 6)
             solve.assert_not_called()
+
+    def test_dense_capture_uses_full_explicit_budget_and_resets_after_gap(self):
+        self.call("select_pair", PAIR)
+        for invalid in (True, 4499, 12001, 5500.5):
+            self.assertFalse(validate("calibrate_pair", dict(**PAIR, capture_ms=invalid)))
+        self.assertTrue(validate("calibrate_pair", dict(**PAIR, capture_ms=12000)))
+        now = [100.]
+        clock = Mock()
+        clock.monotonic.side_effect = lambda: now[0]
+        callbacks = {}
+
+        def emit(rid, cb, start, n):
+            cb(np.array([[float(i), 1., .5] for i in range(start, start+n)]),
+               SimpleNamespace(frame_id="odom", robot_center=(0., 0., .3), pose=(0., 0., .3, 0.),
+                               captured_monotonic=now[0], received_monotonic=now[0],
+                               connection=self.manager.robots[rid].conn))
+
+        async def attach(rid, cb):
+            callbacks["pair"] = rid, cb
+            emit(rid, cb, 0, 1)
+            now[0] += .3
+            emit(rid, cb, 0, 550)
+            now[0] += 1.2
+            emit(rid, cb, 0, 900)
+            now[0] += .3
+            emit(rid, cb, 0, 1950)
+
+        async def step(_):
+            now[0] += .3
+            emit(*callbacks["pair"], 1950, 20)
+
+        fit = PlanarPosePreview(((0., .7, 0., 0.),), reciprocal=True)
+        with (patch("mcp_fleet.time", clock), patch("mcp_fleet.asyncio.sleep", side_effect=step),
+              patch("mcp_fleet._AUTO_CORRECTION_MIN_FRAMES", 2),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=attach),
+              patch.object(self.manager, "_detach_lidar_preview"),
+              patch("mcp_fleet.estimate_planar_preview", return_value=fit) as solve):
+            result = self.run_calibration(dict(**PAIR, capture_ms=9000))
+            self.assertTrue(result["calibrated"], result)
+            self.assertEqual(len(result["calibration"]["samples"]), 4)
+            for sample in result["calibration"]["samples"]:
+                self.assertEqual(sample["gaps"], 1)
+                self.assertGreaterEqual(sample["span_s"], 9.)
+                self.assertEqual(sample["new_points"], 1070)
+            for call in solve.call_args_list:
+                for points in call.kwargs["recent_points"]:
+                    self.assertEqual(points[:, 0].min(), 900.)
 
     def test_side_check_and_cancel_disable_only_the_old_alignment(self):
         self.calibrate()

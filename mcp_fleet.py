@@ -50,10 +50,14 @@ def _slot_difference(a, b):
             abs(math.remainder(a.yaw_deg - b.yaw_deg, 360)))
 
 
-async def _calibrate(manager, pair, tickets, follower_side=None):
+async def _calibrate(manager, pair, tickets, follower_side=None, capture_ms=None):
     """Use two disjoint stationary windows and the unattended, reciprocal solver only."""
     reference, follower = pair
     frames = {}
+    # A 4.5s capture delivered just 518–567 additions on one of the two
+    # devices. Only extend stationary capture, never a motion watchdog.
+    capture_s = capture_ms / 1000 if capture_ms is not None else 2 * _AUTO_CORRECTION_CAPTURE_S
+    measurements = []
 
     async def sample(rid):
         stage = f"第 {window} 轮" + ("基准机" if rid == reference else "跟随机")
@@ -62,9 +66,10 @@ async def _calibrate(manager, pair, tickets, follower_side=None):
         samples = []
         unstable = False
         initial_count = 0
+        gaps = 0
 
         def collect(points, meta):
-            nonlocal unstable, initial_count
+            nonlocal unstable, initial_count, cloud, gaps
             received = meta.received_monotonic
             capture = meta.captured_monotonic if meta.captured_monotonic is not None else received
             if (meta.connection is not tickets[rid].connection
@@ -85,6 +90,12 @@ async def _calibrate(manager, pair, tickets, follower_side=None):
                                      > math.radians(1.5)))):
                 unstable = True
                 return
+            # Check for a jump before rebaselining. Points acquired during a
+            # blackout must not count as continuously observed additions.
+            if samples and capture - samples[-1][0] > 2 * _LIDAR_POSE_MAX_AGE_S:
+                gaps += 1
+                samples.clear()
+                cloud = PointCloudMap.full_resolution()
             cloud.add_frame(points)
             if not samples:
                 initial_count = cloud.point_count
@@ -95,10 +106,12 @@ async def _calibrate(manager, pair, tickets, follower_side=None):
         except Exception:
             raise ToolError(f"{stage}：点云订阅失败，未采到有效帧") from None
         try:
-            deadline = time.monotonic() + _AUTO_CORRECTION_CAPTURE_S
+            deadline = time.monotonic() + capture_s
             while True:
                 additions = cloud.point_count - initial_count
                 summary = f"{stage}（有效 {len(samples)} 帧，新增 {additions} 点）"
+                if gaps:
+                    summary += f"（断流后重采 {gaps} 次）"
                 if unstable:
                     raise ToolError(summary + "：采集时设备移动或坐标系已变化")
                 if not manager.motion_context_current(tickets):
@@ -106,11 +119,15 @@ async def _calibrate(manager, pair, tickets, follower_side=None):
                 now = time.monotonic()
                 # Let sparse views accumulate for the whole capture budget.
                 # The solver requires at least 30 raised cells and checks coverage.
-                enough = additions >= _AUTO_CORRECTION_MIN_POINTS or (now >= deadline and additions >= 30)
+                enough = ((capture_ms is None and additions >= _AUTO_CORRECTION_MIN_POINTS)
+                          or (now >= deadline and additions >= 30))
                 if len(samples) >= _AUTO_CORRECTION_MIN_FRAMES and enough:
                     if now - samples[-1][0] > _LIDAR_POSE_MAX_AGE_S:
                         raise ToolError(summary + "：最新点云已过期")
                     _, center, yaw = samples[-1]
+                    measurements.append(dict(window=window, role="reference" if rid == reference else "follower",
+                                             valid_frames=len(samples), new_points=additions, gaps=gaps,
+                                             span_s=round(samples[-1][0] - samples[0][0], 3)))
                     return cloud.recent_points(), center, yaw, summary
                 if now >= deadline:
                     raise ToolError(summary + "：缺少带有效朝向的稳定新增点云")
@@ -138,10 +155,12 @@ async def _calibrate(manager, pair, tickets, follower_side=None):
         if math.hypot(slot.forward_m, slot.left_m) < _AUTO_CORRECTION_MIN_SEPARATION_M:
             raise ToolError(details + "：配准得到的两机中心过近，请核对站位")
         observations.append((slot, details))
-    (first, _), (slot, details) = observations
+    (first, first_details), (slot, details) = observations
     shift, angle = _slot_difference(first, slot)
     if shift > .03 or angle > 1.5:
-        raise ToolError(f"{details}：两轮位置差 {shift:.3f} m，朝向差 {angle:.2f}°，未通过复核")
+        raise ToolError(f"{first_details}；{details}：两轮位置差 {shift:.3f} m，朝向差 {angle:.2f}°，"
+                        f"前向差 {abs(first.forward_m-slot.forward_m):.3f} m，"
+                        f"横向差 {abs(first.left_m-slot.left_m):.3f} m，未通过复核")
     # The operator's observation is a final cross-check only. It must not
     # generate, rank or promote a candidate from an otherwise ambiguous fit.
     if follower_side:
@@ -151,7 +170,7 @@ async def _calibrate(manager, pair, tickets, follower_side=None):
                 raise ToolError(f"{stats}：与现场同向横排（{follower_side}）不符，前 {measured.forward_m:.3f} m，"
                                 f"左 {measured.left_m:.3f} m，偏航 {measured.yaw_deg:.2f}°")
     report = dict(reference_id=reference, follower_id=follower, **_slot_details(slot),
-                  position_delta_m=shift, yaw_delta_deg=angle)
+                  position_delta_m=shift, yaw_delta_deg=angle, samples=measurements)
     return {reference: (0., 0., 0., 0.), follower: pose}, frames, report
 
 
@@ -463,7 +482,7 @@ class FleetControl:
                     self._last_calibration = None
                 self._calibration_error = "双机校准中，MCP 已停用旧校准"
                 return self._watch(name, manager._submit(_calibrate(
-                    manager, pair, tickets, args.get("follower_side"))))
+                    manager, pair, tickets, args.get("follower_side"), args.get("capture_ms"))))
             if problem := self._calibration_problem(ids):
                 raise ToolError(problem)
             if not manager.can_hold_manual_relative_position(ids):
