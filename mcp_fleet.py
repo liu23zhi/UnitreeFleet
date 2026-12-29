@@ -192,8 +192,9 @@ async def _drive(manager, state, axes, deadline):
 
 
 class FleetControl:
-    def __init__(self, window):
+    def __init__(self, window, *, on_task=None):
         self.window = window
+        self._on_task = on_task
         self.manager = window._manager
         self.panel = window._control_panel
         self.devices = window._list_panel
@@ -235,6 +236,10 @@ class FleetControl:
 
     def _record(self, name, status, message=""):
         self.last_task = {"name": name, "status": status, "message": message}
+        if self._on_task and status not in ("pending", "requested"):
+            report = (self._last_calibration[2] if name == "calibrate_pair" and status == "ok"
+                      and self._last_calibration else None)
+            self._on_task(name, status, message, report)
         return self.last_task
 
     def _watch(self, name, future):

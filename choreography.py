@@ -2250,6 +2250,7 @@ class ChoreoPlayerDialog(QDialog):
 
         # 播放状态
         self._playback_lease = None
+        self._step_report = None
         self._playing          = False
         self._start_t          = 0.0
         self._track_playback: List[_TrackPlayback] = []
@@ -2474,10 +2475,11 @@ class ChoreoPlayerDialog(QDialog):
         self._on_control_lost(lease, reason)
         return False
 
-    def play_once(self) -> bool:
+    def play_once(self, *, on_step=None) -> bool:
         """Start a validated script without a modal event loop."""
         if not self._compat_ok or not self._script.has_any_steps():
             return False
+        self._step_report = on_step
         self._play_btn.hide()
         self._on_play()
         return self._playing
@@ -2571,7 +2573,8 @@ class ChoreoPlayerDialog(QDialog):
         self._progress.setValue(0)
         self._progress.setFormat(f"0.0s / {self._total_ms / 1000:.1f}s")
         self._log(tr("▶ 开始播放"), "#a6e3a1")
-        self._mgr.log_user_action("编排开始播放", self._script.name)
+        if self._step_report is None:
+            self._mgr.log_user_action("编排开始播放", self._script.name)
         
         # 编排播放前：设置所有 Go2 为连续行走模式，支持摇杆控制
         self._setup_continuous_gait()
@@ -2612,7 +2615,8 @@ class ChoreoPlayerDialog(QDialog):
         except Exception:
             pass
         self._log(tr("⏹ 播放停止"), "#f9e2af")
-        self._mgr.log_user_action("编排停止播放", self._script.name)
+        if self._step_report is None:
+            self._mgr.log_user_action("编排停止播放", self._script.name)
         self.playback_ended.emit("stopped")
 
     def _motion_robot_ids(self) -> List[str]:
@@ -2948,6 +2952,8 @@ class ChoreoPlayerDialog(QDialog):
             # 注：ContinuousGait 模式已在 _fire_step 开头设置，这里直接发摇杆
             self._mgr.send_joystick([robot_id], lx, ly, rx, context=self._playback_lease)
             self._last_joy_sent[track_idx] = _time.monotonic()
+        if self._step_report is not None:
+            self._step_report(track_idx, robot_id, step.label, step.duration_ms)
         return True
 
     def _resume_precision_tracks(self, elapsed_ms: int):
@@ -3182,7 +3188,8 @@ class ChoreoPlayerDialog(QDialog):
             pass
         message = "✅ 编排播放完成，已发送收尾停止+恢复站立" if motion_stopped else "编排播放完成"
         self._log(tr(message), "#a6e3a1")
-        self._mgr.log_user_action("编排播放完成", self._script.name)
+        if self._step_report is None:
+            self._mgr.log_user_action("编排播放完成", self._script.name)
         self.playback_ended.emit("completed")
 
     def _log(self, msg: str, color: str = "#a6adc8"):

@@ -14,9 +14,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from PyQt6.QtCore import QLockFile, QObject, pyqtSignal
 from PyQt6.QtNetwork import QNetworkInterface
 
-from fleet_mcp import DIRECTORY, MAX_BYTES, PORT, VERSIONS, ToolError, error, rpc
+from fleet_mcp import DIRECTORY, MAX_BYTES, PORT, TOOLS, VERSIONS, ToolError, error, rpc
 
 logger = logging.getLogger("unitree.mcp")
+_OPERATIONS = {"initialize", "HTTP", *(tool["name"] for tool in TOOLS)}
 
 
 def _saved_lan(value):
@@ -51,12 +52,29 @@ class _Server(ThreadingHTTPServer):
     # SO_REUSEADDR would also permit concurrent listeners on the same port.
     allow_reuse_address = os.name != "nt"
     on_initialize = None
+    on_rejection = None
 
     def __init__(self, host, port, token, dispatch):
         self.token = token
         self.dispatch = dispatch
         self.capacity = threading.BoundedSemaphore(16)
+        self._last_rejections = {}
+        self._notice_lock = threading.Lock()
         super().__init__((host, port), _Handler)
+
+    def report_rejection(self, name, reason):
+        """Only fixed labels can reach Qt. Throttle before queueing a notice."""
+        if self.on_rejection is None:
+            return
+        if not isinstance(name, str) or name not in _OPERATIONS:
+            name = "tools/call"
+        with self._notice_lock:
+            now = time.monotonic()
+            previous = self._last_rejections.get((name, reason))
+            if previous is not None and now - previous < 5:
+                return
+            self._last_rejections[name, reason] = now
+        self.on_rejection(name, reason)
 
     def verify_request(self, request, address):
         request.settimeout(3)
@@ -110,11 +128,13 @@ class _Handler(BaseHTTPRequestHandler):
         authorities = (f"{host}:{port}", host) if port == 80 else (f"{host}:{port}",)
         hosts = self.headers.get_all("Host", [])
         if "Origin" in self.headers or len(hosts) != 1 or hosts[0] not in authorities:
+            self.server.report_rejection("HTTP", "403 · 请求来源或目标地址不符合要求")
             return self.reply(403)
         token = self.server.token
         if token and (len(self.headers.get_all("Authorization", [])) != 1
                       or not secrets.compare_digest(self.headers["Authorization"].encode(),
                                                     b"Bearer " + token.encode())):
+            self.server.report_rejection("HTTP", "401 · 访问令牌缺失或不正确")
             return self.reply(401)
         if self.headers.get("MCP-Protocol-Version", VERSIONS[0]) not in VERSIONS:
             return self.reply(400)
@@ -135,6 +155,11 @@ class _Handler(BaseHTTPRequestHandler):
         answer = rpc(packet, self.server.dispatch, on_initialize=self.server.on_initialize)
         if answer is None:
             return self.reply(202)
+        if answer.get("error", {}).get("code") == -32602:
+            name = packet.get("method")
+            if name == "tools/call" and isinstance(packet.get("params"), dict):
+                name = packet["params"].get("name")
+            self.server.report_rejection(name, "未知工具或参数格式错误")
         self.reply(200, answer)
 
 
@@ -151,6 +176,7 @@ def _save(path, content):
 
 class LocalBridge(QObject):
     changed = pyqtSignal()
+    rejected = pyqtSignal(str, str)
     _request = pyqtSignal(object, object, object, object, object)
 
     def __init__(self, dispatch, *, directory=DIRECTORY, port=PORT, parent=None, on_initialize=None):
@@ -203,13 +229,12 @@ class LocalBridge(QObject):
             if generation is not self._generation or time.monotonic() > deadline:
                 raise ToolError("MCP 已关闭或请求已过期")
             result = self._on_initialize() if name is None else self._dispatch(name, args)
-            if name != "fleet_status":
-                logger.info("MCP %s", name or "initialize")
             future.set_result(result)
         except ToolError as exc:
             future.set_exception(exc)
-        except Exception:
-            logger.exception("MCP request failed: %s", name or "initialize")
+        except Exception as exc:
+            # A library exception may include credentials or a request payload.
+            logger.error("MCP request failed: %s (%s)", name or "initialize", type(exc).__name__)
             future.set_exception(ToolError("操作失败，请查看应用日志。"))
 
     def start(self, *, lan=False, port=None, require_token=True, token="", allow_control=False):
@@ -231,7 +256,10 @@ class LocalBridge(QObject):
             try:
                 return future.result(timeout=1.5)
             except TimeoutError:
-                future.cancel()
+                if future.cancel():
+                    server.report_rejection(name or "initialize", "等待超时，请求未执行")
+                else:
+                    server.report_rejection("HTTP", "响应超时，执行结果待核对，请勿重复发送")
                 raise ToolError("应用忙，请核对状态。") from None
 
         try:
@@ -245,6 +273,11 @@ class LocalBridge(QObject):
                 if not valid_token(self.token):
                     raise ToolError("MCP 令牌无效，请重新生成")
             server = _Server("0.0.0.0" if lan else "127.0.0.1", port, self.token, dispatch)
+            def report(name, reason):
+                if generation is self._generation:
+                    self.rejected.emit(name, reason)
+
+            server.on_rejection = report
             if self._on_initialize is not None:
                 # Use the same Qt deadline and listener generation as tools.
                 # None is reserved for initialize and cannot be a tool name.

@@ -4,7 +4,7 @@ import os
 import tempfile
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QMessageBox,
     QPushButton,
+    QTextEdit,
 )
 from test_relative_position_backend import _FakeRobot
 
@@ -71,6 +72,106 @@ class AppTests(unittest.TestCase):
     def start_client(self):
         self.mcp.bridge.start(allow_control=True)
         self.mcp.initialize()
+
+    def test_activity_reaches_locked_and_manual_logs_and_file_logger(self):
+        self.window.show()
+        manual = self.window._log_panel._log_edit
+        monitor = self.window._mcp_monitor.findChild(QTextEdit)
+        with self.assertLogs("unitree.mcp", level="INFO") as captured:
+            self.start_client()
+            self.call("dance_preview", self.program)
+            self.call("dance_save", self.program)
+            self.call("dance_save", self.program)
+            self.call("dance_play", self.play)
+            self.mcp.player._tick()
+            self.mcp.player._start_t -= 21
+            self.mcp.player._tick()
+            self.assertTrue(monitor.isVisible())
+            lines = monitor.toPlainText()
+            self.assertEqual(lines, manual.toPlainText())
+            self.assertNotIn("[用户操作] 编排", lines)
+            self.window._mcp_takeover.click()
+        self.assertTrue(manual.isVisible())
+        self.assertIn("[MCP] 服务已关闭", manual.toPlainText())
+        self.assertEqual(lines.count("[MCP] dance_save"), 2)
+        for record in captured.records:
+            self.assertIn(record.getMessage(), manual.toPlainText())
+        for marker in ("[MCP] initialize", "dance_preview · 预览通过", "已保存 问候.json",
+                       "已覆盖 问候.json", "开始播放", "轨道 #1 · A · 打招呼",
+                       "轨道 #2 · B · 等待", "dance_play · 时间线完成"):
+            self.assertIn(marker, lines)
+        self.assertNotIn('"tracks"', lines)
+
+    def test_status_logs_coalesce_only_unchanged_polls(self):
+        self.start_client()
+        view = self.window._log_panel._log_edit
+        with patch("mcp_activity.monotonic", return_value=100.) as now:
+            for _ in range(12):
+                self.call("fleet_status", {})
+                self.call("dance_status", {})
+            self.assertEqual(view.toPlainText().count("[MCP] fleet_status"), 1)
+            self.assertEqual(view.toPlainText().count("[MCP] dance_status"), 1)
+            self.manager._set_error("b", "offline")
+            self.call("fleet_status", {})
+            self.assertIn("已连接 1/2", view.toPlainText())
+            self.assertEqual(view.toPlainText().count("[MCP] fleet_status"), 2)
+            now.return_value = 131.
+            self.call("dance_status", {})
+            self.assertEqual(view.toPlainText().count("[MCP] dance_status"), 2)
+
+    def test_async_operations_report_completion_failure_and_cancellation_without_polling(self):
+        self.start_client()
+        pair = {"reference_id": "a", "follower_id": "b"}
+        self.call("select_pair", pair)
+        fleet = self.mcp.fleet
+        report = dict(slot=dict(forward_m=0., left_m=1., yaw_deg=3.),
+                      position_delta_m=.01, yaw_delta_deg=.2)
+        result = (dict.fromkeys("ab", (0., 0., 0., 0.)), dict.fromkeys("ab", "odom"), report)
+        with patch("mcp_fleet._calibrate", return_value=result):
+            self.call("calibrate_pair", pair)
+            fleet.job.result(timeout=2)
+            fleet._poll()
+        failed = Future()
+        failed.set_exception(ToolError("缺少位姿反馈"))
+        fleet._watch("start_hold", failed)
+        fleet._poll()
+        fleet._watch("drive_hold", Future())
+        self.call("stop", {})
+        lines = self.window._log_panel._log_edit.toPlainText()
+        self.assertIn("双机校准已提交 · 基准 A / 跟随 B", lines)
+        self.assertIn("双机校准完成", lines)
+        self.assertIn("两轮差 0.010 m", lines)
+        self.assertIn("start_hold 失败 · 缺少位姿反馈", lines)
+        self.assertIn("drive_hold · 限时平移已取消", lines)
+        self.assertIn("stop · 已请求停止", lines)
+
+    def test_log_summaries_escape_markup_and_omit_credentials_and_private_exceptions(self):
+        self.start_client()
+        token = self.mcp.bridge.token
+        with self.assertLogs("unitree.mcp", level="INFO") as captured:
+            self.call("save_preset", {"name_in_app": "<b>组合</b>&" + token, "robot_ids": ["a"]})
+            with self.assertRaises(ToolError):
+                self.call("private-tool", {"access_token": "private-arg"})
+            with self.assertRaises(ToolError):
+                self.call("dance_play", self.play)
+            with patch.object(self.mcp.library, "dispatch", side_effect=RuntimeError("private-exception")):
+                with self.assertRaises(RuntimeError):
+                    self.call("dance_list", {})
+        lines = self.window._log_panel._log_edit.toPlainText()
+        self.assertIn("<b>组合</b>&***", lines)
+        self.assertIn("dance_play 失败", lines)
+        self.assertIn("dance_list 失败", lines)
+        for secret in (token, "private-", "hidden-token", "hidden-key", "TEST1", "192.168.40.1"):
+            self.assertNotIn(secret, lines + str(captured.output))
+
+    def test_reporting_error_does_not_change_an_accepted_result(self):
+        self.start_client()
+        with (patch.object(self.mcp.activity, "_devices", side_effect=RuntimeError("private-failure")),
+              self.assertLogs("unitree.mcp", level="ERROR") as logged):
+            self.call("dance_save", self.program)
+            self.assertEqual(self.call("dance_play", self.play)["state"], "playing")
+        self.assertNotIn("private-failure", str(logged.output))
+        self.assertTrue(self.mcp.player._timer.isActive())
 
     def test_only_takeover_and_emergency_remain_after_client_initialize(self):
         self.window.show()

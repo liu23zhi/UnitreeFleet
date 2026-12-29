@@ -139,6 +139,21 @@ class TransportTests(unittest.TestCase):
         self.app.processEvents()
         self.assertFalse(self.initializations)
 
+    def test_rejection_notices_are_bounded_and_never_echo_request_values(self):
+        self.bridge.start()
+        notices = []
+        self.bridge.rejected.connect(lambda name, reason: notices.append((name, reason)))
+        for _ in range(3):
+            self.assertEqual(self.post({"Authorization": "Bearer private-header"})[0], 401)
+            for name in ("drive_hold", "private-tool"):
+                self.post({"Authorization": "Bearer " + self.bridge.token}, method="tools/call",
+                          params={"name": name, "arguments": {"token": "private-argument"}})
+        self.app.processEvents()
+        self.assertEqual([name for name, _ in notices], ["HTTP", "drive_hold", "tools/call"])
+        self.assertNotIn("private", str(notices))
+        self.assertNotIn(self.bridge.token, str(notices))
+        self.assertFalse(self.calls)
+
     def test_gui_refusal_propagates_to_stdio_and_can_retry(self):
         self.bridge.start()
         self.reject_init = True

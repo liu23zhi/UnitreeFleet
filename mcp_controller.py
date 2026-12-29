@@ -6,6 +6,7 @@ from PyQt6.QtWidgets import QApplication
 from backend import STATUS_CONNECTED
 from choreography import ChoreoPlayerDialog, check_script_compat
 from fleet_mcp import ToolError, validate
+from mcp_activity import MCPActivity
 from mcp_bridge import LocalBridge
 from mcp_dance import DanceLibrary
 from mcp_dance_schema import DANCE_TOOLS
@@ -17,14 +18,16 @@ _AUTHORING = {item["name"] for item in DANCE_TOOLS}
 class MCPController:
     def __init__(self, window):
         self.window = window
-        self.fleet = FleetControl(window)
+        self.bridge = LocalBridge(self.dispatch, parent=window, on_initialize=self.initialize)
+        self.activity = MCPActivity(window._manager, self.bridge)
+        self.bridge.rejected.connect(self.activity.failed)
+        self.fleet = FleetControl(window, on_task=self.activity.task)
         window._control_panel.manual_control_requested.connect(self.fleet.take_over)
         self.library = DanceLibrary()
         self.player = None
         self._dance = {"state": "idle"}
         self.initialized = False
         self.emergency = False
-        self.bridge = LocalBridge(self.dispatch, parent=window, on_initialize=self.initialize)
         self.bridge.changed.connect(self._listener_changed)
 
     @property
@@ -36,9 +39,17 @@ class MCPController:
             self.initialized = False
             if self.player is not None or self.fleet.busy():
                 self.stop()
+        self.activity.listener()
 
     def initialize(self):
         """Reserve the UI only after a client reaches the active listener."""
+        try:
+            self._initialize()
+        except ToolError as exc:
+            self.activity.failed("initialize", exc)
+            raise
+
+    def _initialize(self):
         if self.emergency or not self.bridge.is_listening():
             raise ToolError("MCP 已停止，请在本机接管")
         if self.initialized:
@@ -50,6 +61,7 @@ class MCPController:
             raise ToolError("请先结束本机操作后再初始化 MCP")
         self.initialized = True
         self.window._refresh_mcp_status()
+        self.activity.write("initialize · 客户端已连接，本地操作已锁定")
 
     def emergency_stop(self):
         # Invalidate Go2 motion immediately, before socket shutdown or a G1
@@ -57,6 +69,7 @@ class MCPController:
         self.emergency = True
         try:
             self.window._manager.emergency_stop_all_go2()
+            self.activity.write("🚨 本地紧急停止 · 已请求停止全部 Go2，G1 阻尼需单独确认", warning=True)
         finally:
             try:
                 if self.player is not None:
@@ -77,6 +90,18 @@ class MCPController:
         return self.fleet.stop()
 
     def dispatch(self, name, args):
+        try:
+            result = self._dispatch(name, args)
+        except ToolError as exc:
+            self.activity.failed(name, exc)
+            raise
+        except Exception:
+            self.activity.failed(name, "操作异常，请检查设备状态")
+            raise
+        self.activity.result(name, args, result)
+        return result
+
+    def _dispatch(self, name, args):
         if self.emergency or not self.bridge.is_listening() or not validate(name, args):
             raise ToolError("MCP 未开启或工具参数无效")
         if not self.initialized:
@@ -156,7 +181,7 @@ class MCPController:
         player = ChoreoPlayerDialog(script, self.window._manager, robots, parent=self.window)
         player.setWindowTitle("MCP · " + player.windowTitle())
         try:
-            if not player.play_once():
+            if not player.play_once(on_step=self.activity.step):
                 raise ToolError("无法取得编排控制权，请核对设备状态")
         except Exception:
             player.reject()
@@ -183,4 +208,5 @@ class MCPController:
         self.player = None
         player.hide()
         player.deleteLater()
+        self.activity.playback_ended(self._dance)
         self.window._refresh_statusbar()

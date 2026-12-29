@@ -1832,7 +1832,7 @@ class LogPanel(QWidget):
         self._log_edit = QTextEdit()
         self._log_edit.setReadOnly(True)
         self._log_edit.setFixedHeight(140)
-        self._log_edit.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self._log_edit.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
         root.addWidget(self._log_edit)
 
         self._expanded = True
@@ -1852,23 +1852,23 @@ class LogPanel(QWidget):
 
     def append(self, msg: str):
         # 按内容着色
-        if "✅" in msg or "✓" in msg or "成功" in msg:
-            color = "#a6e3a1"
-        elif "❌" in msg or "失败" in msg or "错误" in msg or "异常" in msg:
+        if "❌" in msg or "失败" in msg or "错误" in msg or "异常" in msg:
             color = "#f38ba8"
-        elif "⚠" in msg or "警告" in msg or "跳过" in msg:
+        elif "⚠" in msg or "警告" in msg or "跳过" in msg or "已取消" in msg or "中断" in msg:
             color = "#f9e2af"
+        elif "✅" in msg or "✓" in msg or "成功" in msg or ("[MCP]" in msg and "完成" in msg):
+            color = "#a6e3a1"
         elif "⏳" in msg or "▶" in msg or "发送" in msg or "正在" in msg:
             color = "#89b4fa"
         elif "🚨" in msg or "紧急" in msg:
             color = "#fab387"
-        elif "用户操作" in msg:
+        elif "用户操作" in msg or "[MCP]" in msg:
             color = "#cba6f7"
         else:
             color = "#a6adc8"
 
         self._log_edit.append(
-            f'<span style="color:{color};">{msg}</span>')
+            f'<span style="color:{color};">{escape(msg)}</span>')
         sb = self._log_edit.verticalScrollBar()
         sb.setValue(sb.maximum())
 
@@ -2987,7 +2987,7 @@ class MainWindow(QMainWindow):
         log.setDocument(self._log_panel._log_edit.document())
         log.setReadOnly(True)
         log.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
-        log.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        log.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
         scroll = log.verticalScrollBar()
         scroll.rangeChanged.connect(lambda _, maximum: scroll.setValue(maximum))
         layout.addWidget(log, 2)
