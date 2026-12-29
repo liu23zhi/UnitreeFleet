@@ -1,0 +1,378 @@
+"""Closed-loop desktop/HTTP tests with synthetic Go2 transports and telemetry."""
+import json
+import math
+import os
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt6.QtWidgets import QApplication
+from go2_simulator import SimulatedPair
+
+import fleet_mcp
+from backend import RTC_TOPIC, SPORT_CMD, ConfigManager
+from main_window import MainWindow
+from mcp_bridge import LocalBridge
+from mcp_dance import DanceLibrary
+
+
+class SimulationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        dances = root / "choreo_auto"
+        dances.mkdir()
+        # The app and adapter cannot use the operator's discovery/config files.
+        # No code path in this fixture may open a real robot connection.
+        for replacement in (
+            patch.object(fleet_mcp, "DIRECTORY", root),
+            patch("backend.UnitreeWebRTCConnection", side_effect=AssertionError("real connection")),
+            patch("main_window.ConfigManager", return_value=ConfigManager(str(root / "config.json"))),
+            patch("mcp_controller.LocalBridge", partial(LocalBridge, directory=root, port=0)),
+            patch("mcp_controller.DanceLibrary", partial(DanceLibrary, dances)),
+        ):
+            replacement.start()
+            self.addCleanup(replacement.stop)
+        self.window = MainWindow()
+        self.addCleanup(self.window.deleteLater)
+        self.manager = self.window._manager
+        self.addCleanup(self.manager._thread.join, 3)
+        self.addCleanup(self.window.close)
+        self.pair = SimulatedPair(self.manager)
+        self.addCleanup(self.pair.stop)
+        self.args = self.pair.args
+        self.window._mcp.bridge.start(allow_control=True)
+        self.addCleanup(self.window._mcp.shutdown)
+        self.assertEqual(self.window._mcp.bridge.bind_address[0], "127.0.0.1")
+        self.client = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(self.client.shutdown)
+        self.call("select_pair", **self.args)
+        self.call("refresh_avoidance", **self.args)
+        status = self.until(lambda s: all(r["avoidance"]["actual"] is True for r in s["robots"]))
+        self.assertEqual(status["server_version"], fleet_mcp.SERVER_VERSION)
+
+    def call(self, tool, **args):
+        # Exercise the stdio adapter's real local HTTP client. The socket thread
+        # marshals back onto Qt, while RobotManager has its own asyncio thread.
+        future = self.client.submit(fleet_mcp.local_call, tool, args)
+        until = time.monotonic() + 4
+        while not future.done() and time.monotonic() < until:
+            self.app.processEvents()
+            time.sleep(.002)
+        return future.result(timeout=.1)
+
+    def until(self, predicate, timeout=4):
+        end = time.monotonic() + timeout
+        while True:
+            status = self.call("fleet_status")
+            if predicate(status):
+                return status
+            if time.monotonic() > end:
+                self.fail(json.dumps(status, ensure_ascii=False))
+            time.sleep(.02)
+
+    def wait_task(self, name, expected="ok", timeout=4):
+        state = self.until(lambda s: s["last_task"]["status"] != "pending", timeout)
+        self.assertEqual((state["last_task"]["name"], state["last_task"]["status"]),
+                         (name, expected), state)
+        return state
+
+    def start(self, *, calibrate=False):
+        if calibrate:
+            self.call("calibrate_pair", **self.args, follower_side="left")
+            state = self.wait_task("calibrate_pair", timeout=45)
+            self.assertTrue(state["calibrated"])
+            self.assertEqual(len(state["calibration"]["samples"]), 4)
+            self.assertAlmostEqual(state["calibration"]["slot"]["left_m"], .593, delta=.015)
+        else:
+            # Seed the known odometry frame transform for fault-only scenarios.
+            self.manager.set_ground_alignment(
+                self.pair.leader.id, {r.id: (*r.origin, 0., 0.) for r in self.pair.robots},
+                {r.id: "odom" for r in self.pair.robots})
+        self.call("start_hold", **self.args)
+        result = self.until(lambda s: s["hold"] == "ready")
+        self.assertAlmostEqual(result["slot"]["yaw_deg"], math.degrees(self.pair.follower.heading), delta=.5)
+        self.assertFalse(any(r.sticks() for r in self.pair.robots))
+
+    def assert_stopped(self):
+        self.call("stop")
+        self.until(lambda s: s["hold"] == "off" and all(
+            r["motion_owner"] == "idle" for r in s["robots"]))
+        for robot in self.pair.robots:
+            self.assertFalse(any(robot.sticks()[-1].values()))
+            self.assertTrue(any(t == RTC_TOPIC["SPORT_MOD"] and
+                                p["header"]["identity"]["api_id"] == SPORT_CMD["StopMove"]
+                                for _, t, p in robot.packets))
+            self.assertTrue(robot.avoidance)
+
+    def test_preset_and_choreography_round_trip_with_simulated_devices(self):
+        ids = [r.id for r in self.pair.robots]
+        preset = dict(name_in_app="双机测试", robot_ids=ids)
+        self.assertFalse(self.call("save_preset", **preset)["overwritten"])
+        self.assertTrue(self.call("save_preset", **preset)["overwritten"])
+        self.call("update_preset", name_in_app="双机测试", new_name="双机", robot_names=["右机", "左机"])
+        saved, = self.call("list_presets")["presets"]
+        self.assertEqual([r["name"] for r in saved["robots"]], ["右机", "左机"])
+        self.assertEqual(self.call("connect_preset", name_in_app="双机")["robot_ids"], ids)
+
+        example = Path(__file__).resolve().parents[1] / "examples" / "双机呼应.json"
+        program = json.loads(example.read_text(encoding="utf-8"))["mcp_program"]
+        self.assertTrue(self.call("dance_catalog"))
+        preview = self.call("dance_preview", **program)
+        self.assertEqual(self.call("dance_list")["files"], [])
+        saved = self.call("dance_save", **program)
+        self.assertFalse(saved["overwritten"])
+        self.assertEqual(saved["duration_ms"], preview["duration_ms"])
+        self.assertTrue(self.call("dance_save", **program)["overwritten"])
+        filename = saved["filename"]
+        self.assertEqual(self.call("dance_list")["files"], [filename])
+        self.assertEqual(self.call("dance_read", filename=filename)["program"], program)
+        self.call("dance_play", filename=filename, robot_ids=ids)
+        self.assertEqual(self.call("dance_status")["state"], "playing")
+        with self.assertRaises(fleet_mcp.ToolError):
+            self.call("start_hold", **self.args)
+        # Inspect dispatch on the two simulated transports, not just the UI
+        # timer. The sample starts the second greeting one second later.
+        def greetings(robot):
+            return [stamp for stamp, topic, payload in robot.packets
+                    if topic == RTC_TOPIC["SPORT_MOD"]
+                    and payload["header"]["identity"]["api_id"] == SPORT_CMD["Hello"]]
+
+        self.until(lambda _: all(greetings(r) for r in self.pair.robots))
+        (first,), (second,) = [greetings(r) for r in self.pair.robots]
+        self.assertLess(first, second)
+        self.call("stop")
+        self.assertEqual(self.call("dance_status")["state"], "stopped")
+        self.until(lambda s: all(r["motion_owner"] == "idle" for r in s["robots"]))
+
+    def test_pair_from_lidar_to_alignment_travel_and_stop(self):
+        self.start(calibrate=True)
+        self.call("straighten_pair", **self.args)
+        turn = self.wait_task("straighten_pair")["last_motion"]
+        follower = self.pair.follower
+        self.assertLess(turn["robots"][follower.id]["yaw_deg"], -2.)
+        self.assertEqual(turn["robots"][self.pair.leader.id]["packets"], 0)
+        self.assertGreater(turn["robots"][follower.id]["packets"], 0)
+        self.assertLess(abs(follower.heading), .053)
+        self.assertAlmostEqual(follower.y, .593)
+        self.assertFalse(any(any(p.values()) for p in self.pair.leader.sticks()))
+        self.call("adjust_formation", **self.args, forward_m=-.038, left_m=.68, yaw_deg=0.)
+        layout = self.wait_task("adjust_formation")["last_motion"]
+        self.assertGreater(layout["motion_id"], turn["motion_id"])
+        self.assertGreater(layout["robots"][follower.id]["left_m"], .03)
+        self.assertAlmostEqual(follower.y, .68, delta=.051)
+        before = {r.id: r.x for r in self.pair.robots}
+        pending = self.call("drive_distance", **self.args, forward_m=-.10)
+        state = self.wait_task("drive_distance")
+        self.assertEqual(pending["motion_id"], state["last_motion"]["motion_id"])
+        self.assertEqual(pending["motion_id"], state["travel"]["motion_id"])
+        self.assertEqual(state["travel"]["phase"], "completed")
+        for robot in self.pair.robots:
+            measured = state["travel"]["robots"][robot.id]["forward_m"]
+            self.assertAlmostEqual(robot.x - before[robot.id], -.10, delta=.015)
+            self.assertAlmostEqual(robot.x - before[robot.id], measured, delta=.003)
+        self.assert_stopped()
+        self.assertEqual(self.call("fleet_status")["last_motion"], state["last_motion"])
+
+    def test_small_heading_and_seven_centimetre_outward_request_are_not_lost_in_tolerance(self):
+        follower = self.pair.follower
+        follower.heading = math.radians(2.82)
+        follower.start_delay = .65
+        self.start()
+        self.call("straighten_pair", **self.args)
+        turn = self.wait_task("straighten_pair")
+        self.call("adjust_formation", **self.args, forward_m=-.038, left_m=.663, yaw_deg=0.)
+        layout = self.wait_task("adjust_formation")
+        with self.subTest(action="straighten"):
+            self.assertLessEqual(abs(turn["slot"]["yaw_deg"]), 1.5)
+            self.assertGreater(turn["last_motion"]["robots"][follower.id]["packets"], 0)
+        with self.subTest(action="outward"):
+            self.assertAlmostEqual(follower.y - follower.origin[1], .07, delta=.02)
+            self.assertAlmostEqual(layout["slot"]["left_m"], .663, delta=.02)
+            self.assertAlmostEqual(follower.x, follower.origin[0], delta=.001)
+        self.assertFalse(any(any(p.values()) for p in self.pair.leader.sticks()))
+        self.assert_stopped()
+
+    def test_boundary_target_preserves_clearance_after_braking(self):
+        self.pair.follower.heading = math.radians(2.82)
+        self.pair.follower.stop_delay = .08
+        self.start()
+        self.call("adjust_formation", **self.args, forward_m=0., left_m=.40, yaw_deg=0.)
+        status = self.wait_task("adjust_formation", timeout=6)
+        self.assertEqual(status["hold"], "ready")
+        self.assertTrue(.42 <= self.pair.follower.y <= .45)
+        self.assertLessEqual(abs(status["slot"]["yaw_deg"]), 1.5)
+        self.assert_stopped()
+
+    def test_timed_move_records_submitted_packets_separately_from_displacement(self):
+        self.start()
+        for robot in self.pair.robots:
+            robot.start_delay = .65
+        self.call("drive_hold", **self.args, forward_mps=-.06, left_mps=0., duration_ms=250)
+        short = self.wait_task("drive_hold")["last_motion"]
+        self.assertIn("未判定到位", short["message"])
+        for data in short["robots"].values():
+            self.assertGreater(data["packets"], 0)
+            self.assertEqual(data["forward_m"], 0.)
+        self.call("drive_hold", **self.args, forward_mps=-.06, left_mps=0., duration_ms=800)
+        long = self.wait_task("drive_hold")["last_motion"]
+        for rid, data in long["robots"].items():
+            self.assertGreater(data["packets"], short["robots"][rid]["packets"])
+            self.assertTrue(-.02 < data["forward_m"] < -.001, data)
+        self.assert_stopped()
+        self.assertEqual(self.call("fleet_status")["last_motion"], long)
+
+    def test_stopping_after_backend_completion_does_not_relabel_it_cancelled(self):
+        self.start()
+        self.call("drive_hold", **self.args, forward_mps=-.06, left_mps=0., duration_ms=250)
+        # Keep Qt idle until the backend withdraws input. A stop can be
+        # dispatched before the next UI completion poll.
+        self.window._mcp.fleet.job.result(timeout=2.)
+        self.window._mcp.stop()
+        state = self.call("fleet_status")
+        self.assertEqual(state["last_motion"]["status"], "ok")
+        self.assertEqual(state["last_task"]["name"], "stop")
+        self.assertTrue(all(not any(r.sticks()[-1].values()) for r in self.pair.robots))
+
+    def test_loss_of_avoidance_while_driving_retires_command(self):
+        self.start()
+        self.call("drive_distance", **self.args, forward_m=.10)
+        self.until(lambda s: self.pair.leader.x > .005)
+        self.pair.follower.avoidance = False
+        self.call("refresh_avoidance", **self.args)
+        state = self.until(lambda s: s["last_motion"]["status"] == "failed")
+        self.assertEqual(state["travel"]["phase"], "failed")
+        self.assertTrue(all(not any(r.sticks()[-1].values()) for r in self.pair.robots))
+        with self.assertRaises(fleet_mcp.ToolError):
+            self.call("drive_distance", **self.args, forward_m=.10)
+
+    def test_delayed_pair_reaches_target_when_both_make_progress(self):
+        for robot in self.pair.robots:
+            robot.start_delay = .60
+            robot.stop_delay = .08
+        self.start()
+        self.call("drive_distance", **self.args, forward_m=.10)
+        state = self.wait_task("drive_distance")
+        for robot in self.pair.robots:
+            self.assertAlmostEqual(robot.x - robot.origin[0], .10, delta=.015)
+            self.assertGreater(state["travel"]["drive_packets"][robot.id], 20)
+        self.assert_stopped()
+
+    def test_formation_feedback_failure_preserves_command_outcome(self):
+        self.start()
+        self.call("adjust_formation", **self.args, forward_m=-.038, left_m=.73, yaw_deg=6.)
+        self.until(lambda s: self.pair.follower.y > .598)
+        self.pair.follower.feedback = False
+        status = self.until(lambda s: s["hold"] == "off")
+        self.assertEqual(status["last_task"]["name"], "adjust_formation")
+        self.assertEqual(status["last_task"]["status"], "failed")
+        self.assertIn("位姿", status["last_motion"]["message"])
+        self.assertFalse(any(self.pair.follower.sticks()[-1].values()))
+        self.call("stop")
+        self.assertEqual(self.call("fleet_status")["last_motion"], status["last_motion"])
+
+    def test_rejected_brake_is_not_an_arrival_and_disallows_more_motion(self):
+        self.start()
+        follower = self.pair.follower
+        send = follower.publish_without_callback
+
+        def reject_brake(topic, data=None, msg_type=None):
+            if topic == RTC_TOPIC["SPORT_MOD"] and data["header"]["identity"]["api_id"] == SPORT_CMD["StopMove"]:
+                return False
+            return send(topic, data, msg_type)
+
+        with patch.object(follower, "publish_without_callback", side_effect=reject_brake):
+            self.call("drive_distance", **self.args, forward_m=-.06)
+            state = self.until(lambda s: s["hold"] == "off")
+        self.assertEqual(state["last_motion"]["status"], "failed")
+        self.assertIn("停车", state["last_motion"]["message"])
+        self.assertEqual(state["travel"]["phase"], "failed")
+        with self.assertRaises(fleet_mcp.ToolError):
+            self.call("drive_hold", **self.args, forward_mps=.06, left_mps=0., duration_ms=250)
+        for r in self.pair.robots:
+            self.assertFalse(any(r.sticks()[-1].values()))
+
+    def test_late_coast_does_not_finish_successfully_or_restart(self):
+        self.start()
+        for robot in self.pair.robots:
+            robot.stop_delay = .6
+        self.call("drive_distance", **self.args, forward_m=-.06)
+        state = self.wait_task("drive_distance", "failed")
+        self.assertIn("超限", state["travel"]["reason"])
+        self.assert_stopped()
+        for robot in self.pair.robots:
+            self.assertFalse(any(p["ly"] > 0 for p in robot.sticks()))
+
+    def test_local_takeover_during_measured_move(self):
+        self.start()
+        self.call("drive_distance", **self.args, forward_m=.1)
+        self.until(lambda s: self.pair.leader.x > .005)
+        self.window._mcp_takeover.click()
+        self.assertFalse(self.window._mcp.bridge.is_listening())
+        self.assertFalse(self.window._mcp.frozen)
+        until = time.monotonic() + 1.
+        while self.manager._manual_hold_state is not None and time.monotonic() < until:
+            self.app.processEvents()
+            time.sleep(.01)
+        self.assertIsNone(self.manager._manual_hold_state)
+        for robot in self.pair.robots:
+            self.assertFalse(any(robot.sticks()[-1].values()))
+            self.assertLess(robot.x - robot.origin[0], .04)
+
+    def test_stick_dead_zone_prevents_false_arrival(self):
+        self.start()
+        for robot in self.pair.robots:
+            robot.dead_zone = .11
+        self.call("drive_distance", **self.args, forward_m=-.10)
+        state = self.wait_task("drive_distance", "failed")
+        for robot in self.pair.robots:
+            self.assertGreater(state["travel"]["drive_packets"][robot.id], 0)
+            self.assertEqual(robot.x, robot.origin[0])
+        self.assert_stopped()
+
+    def test_tapered_side_step_stalls_in_dead_zone_before_overall_timeout(self):
+        follower = self.pair.follower
+        follower.heading = math.radians(2.82)
+        follower.start_delay = .65
+        follower.dead_zone = .05
+        self.start()
+        self.call("adjust_formation", **self.args, forward_m=-.038, left_m=.663, yaw_deg=0.)
+        status = self.wait_task("adjust_formation", "failed", timeout=6)
+        motion = status["last_motion"]
+        self.assertIn("停滞", motion["message"])
+        self.assertLess(motion["elapsed_s"], 4.)
+        self.assertTrue(.015 < motion["robots"][follower.id]["left_m"] < .05)
+        self.assertFalse(any(follower.sticks()[-1].values()))
+        self.assert_stopped()
+
+    def test_one_stalled_robot_stops_moving_peer(self):
+        self.start()
+        self.pair.follower.gain = 0.
+        self.call("drive_distance", **self.args, forward_m=.10)
+        self.wait_task("drive_distance", "failed")
+        self.assert_stopped()
+        self.assertGreater(self.pair.leader.x, 0.)
+        self.assertLess(self.pair.leader.x, .045)
+        self.assertEqual(self.pair.follower.x, self.pair.follower.origin[0])
+
+    def test_feedback_loss_during_motion_stops_and_does_not_resume(self):
+        self.start()
+        self.call("drive_distance", **self.args, forward_m=-.10)
+        self.until(lambda s: self.pair.leader.x < -.005)
+        self.pair.follower.feedback = False
+        self.wait_task("drive_distance", "failed")
+        self.assert_stopped()
+        self.pair.follower.feedback = True
+        counts = [len(r.sticks()) for r in self.pair.robots]
+        time.sleep(.20)
+        self.assertEqual([len(r.sticks()) for r in self.pair.robots], counts)

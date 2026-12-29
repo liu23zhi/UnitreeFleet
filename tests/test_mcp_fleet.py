@@ -341,8 +341,12 @@ class FleetControlTests(unittest.TestCase):
                           wraps=self.manager._apply_manual_formation_async) as apply:
             self.assertEqual(self.call("straighten_pair", PAIR)["status"], "pending")
             self.wait_until(lambda: self.call("fleet_status", {})["last_task"]["status"] == "ok")
-            apply.assert_awaited_once_with(self.manager._manual_hold_state,
-                                           {"mode": "straighten", "disable_avoidance": False})
+            apply.assert_awaited_once()
+            state, spec = apply.await_args.args
+            self.assertIs(state, self.manager._manual_hold_state)
+            self.assertEqual(spec["mode"], "straighten")
+            self.assertFalse(spec["disable_avoidance"])
+            self.assertFalse(self.manager._formation_cancelled(spec))
 
     def test_measured_row_accepts_40cm_target_and_rejects_diagonal_overlap(self):
         self.call("select_pair", PAIR)
@@ -469,6 +473,26 @@ class FleetControlTests(unittest.TestCase):
             job.result(timeout=1)
         self.assertEqual(state["drive_packets"], {"a": 0, "b": 0})
         self.assertFalse(self._joystick("a") or self._joystick("b"))
+
+    def test_bad_diagnostic_pose_does_not_prevent_stop_or_imply_zero_travel(self):
+        self.start_hold()
+        with patch("mcp_fleet.estimate_ground_pose", side_effect=ValueError("private")):
+            with self.assertRaisesRegex(ToolError, "起始位姿"):
+                self.call("drive_hold", DRIVE)
+        self.assertIsNone(self.control.job)
+        self.call("drive_hold", dict(DRIVE, duration_ms=800))
+        self.wait_until(lambda: all(self._joystick(rid) for rid in "ab"))
+        with patch("mcp_fleet.estimate_ground_pose", side_effect=ValueError("private")):
+            self.call("stop", {})
+        self.wait_until(lambda: all(self.manager.motion_status(r).owner == "idle" for r in "ab"))
+        motion = self.call("fleet_status", {})["last_motion"]
+        self.assertEqual(motion["status"], "cancelled")
+        self.assertNotIn("private", json.dumps(motion))
+        for rid, data in motion["robots"].items():
+            self.assertIsNone(data["forward_m"])
+            self.assertFalse(data["feedback_updated"])
+            self.assertGreater(data["packets"], 0)
+            self.assertFalse(any(self._joystick(rid)[-1].values()))
 
     def _joystick(self, rid):
         return [msg for topic, msg, *_ in self.manager.robots[rid].conn.datachannel.pub_sub.published

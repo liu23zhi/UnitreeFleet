@@ -10,6 +10,7 @@ from mcp_dance_schema import DANCE_TOOLS, FILENAME, MAX_TRACKS
 
 DIRECTORY = Path(os.environ.get("UNITREE_MCP_DIR", Path.home() / ".unitree_multicontrol"))
 PORT = 18765
+SERVER_VERSION = "1.2.0"
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_BYTES = 65536
 OFFLINE = "请先启动 MultiRobotApp.py 并在主窗口开启 MCP。"
@@ -36,7 +37,7 @@ PAIR = {"reference_id": TEXT, "follower_id": TEXT}
 ROBOT_IDS = {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 128,
              "uniqueItems": True}
 TOOLS = [
-    tool("fleet_status", "查看设备 ID、连接、电量、避障、当前选择、保持、实际相对位置和最近任务结果。"),
+    tool("fleet_status", "查看服务版本、连接、电量、避障、当前选择、保持、相对站位和逐机里程。用 last_motion 核对最近一次移动，停车后仍保留。"),
     tool("list_presets", "列出已保存的配置名及设备顺序、名称和类型，不返回连接凭据。"),
     tool("save_preset", "按给定顺序将设备列表中指定的机器人保存为配置，直接覆盖同名配置。不会连接或移动。", name_in_app=TEXT, robot_ids=ROBOT_IDS),
     tool("update_preset", "离线修改已有配置的名称或各位置的设备名，直接覆盖。robot_names 须按 list_presets 的顺序提供全部名称，保留原连接信息。",
@@ -130,7 +131,7 @@ def rpc(packet, dispatch, *, on_initialize=None):
                 return error(rid, -32000, str(exc))
         result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
                   "capabilities": {"tools": {"listChanged": False}},
-                  "serverInfo": {"name": "unitree-fleet", "version": "1.1.0"},
+                  "serverInfo": {"name": "unitree-fleet", "version": SERVER_VERSION},
                   "instructions": "编舞先用 dance_catalog、dance_preview，再用 dance_save 保存。"
                                   "实机播放前用 dance_read 和 fleet_status 核对动作及设备顺序。"
                                   "实机操作未响应时先查询状态，不要自动重试。"}
@@ -174,7 +175,7 @@ def _local_request(method, params):
         if method == "tools/call" and config.get("listener") != _initialized_listener:
             _post_local(config, "initialize", {
                 "protocolVersion": VERSIONS[0], "capabilities": {},
-                "clientInfo": {"name": "unitree-fleet-stdio", "version": "1.1.0"}})
+                "clientInfo": {"name": "unitree-fleet-stdio", "version": SERVER_VERSION}})
             _initialized_listener = config.get("listener")
         result = _post_local(config, method, params)
     except ConnectionRefusedError:

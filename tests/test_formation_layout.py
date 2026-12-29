@@ -41,6 +41,15 @@ class FormationLayoutTests(unittest.TestCase):
         self.assertEqual(limited["a"], limited["b"])
         self.assertAlmostEqual(limited["a"][1], .06)
 
+    def test_close_row_reserve_is_checked_on_the_observation_not_the_target(self):
+        for sign in (-1., 1.):
+            ref = (0., 0., 0.)
+            target = (0., sign * .40, 0.)
+            self.assertTrue(compact_path_ok(ref, (0., sign * .42, 0.), target))
+            self.assertFalse(compact_path_ok(ref, (0., sign * .419, 0.), target))
+            self.assertFalse(compact_path_ok(ref, (0., sign * .435, math.radians(4)), target))
+            self.assertFalse(compact_path_ok(ref, (0., -sign * .5, 0.), target))
+
     def test_row_preset_keeps_reference_fixed_and_orders_sides(self):
         slots = preset_slots(["reference", "right", "far_right"], "reference",
                              PRESET_ROW, 0.8)

@@ -155,7 +155,7 @@ class MCPActivity:
         elif status in ("ok", "cancelled", "ended"):
             outcome = {"ok": "完成", "cancelled": "已取消", "ended": "已结束"}[status]
             if name == "drive_hold" and status == "ok":
-                outcome = "输入已结束"
+                outcome = reason or "输入已结束"
             if name == "drive_distance" and status == "ok":
                 outcome = f"里程计复核通过 · {reason}"
             if name == "start_hold" and status == "ok":

@@ -73,6 +73,20 @@ class AppTests(unittest.TestCase):
         self.mcp.bridge.start(allow_control=True)
         self.mcp.initialize()
 
+    def test_status_timeout_is_replaced_and_stops_when_window_closes(self):
+        self.start_client()
+        self.manager.robot_status_changed.emit("a", STATUS_CONNECTED, "")
+        timer = self.window._message_timer
+        self.assertTrue(timer.isActive())
+        self.assertIs(timer.parent(), self.window)
+        self.manager._set_error("a", "lost")
+        self.assertEqual(timer.interval(), 6000)
+        self.manager.command_result.emit("b", True, "")
+        self.assertEqual(timer.interval(), 3000)
+        self.assertIn("B", self.window._sb_cmd_lbl.text())
+        self.window.close()
+        self.assertFalse(timer.isActive())
+
     def test_activity_reaches_locked_and_manual_logs_and_file_logger(self):
         self.window.show()
         manual = self.window._log_panel._log_edit

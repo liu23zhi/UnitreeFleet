@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from fleet_mcp import ToolError
+from fleet_mcp import SERVER_VERSION, ToolError
 from i18n import tr
 from mcp_bridge import valid_token
 
@@ -27,7 +27,7 @@ class MCPSettingsDialog(QDialog):
         super().__init__(parent)
         self._bridge = bridge
         self._stop_callback = stop_callback
-        self.setWindowTitle(tr("MCP 设置"))
+        self.setWindowTitle(f'{tr("MCP 设置")} · {SERVER_VERSION}')
         self.setMinimumWidth(560)
         self.setStyleSheet("""
             QDialog, QScrollArea, QWidget#addressPanel { background: #1e1e2e; }

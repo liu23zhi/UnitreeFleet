@@ -24,6 +24,7 @@ _HALF_LENGTH_M = .35
 _HALF_WIDTH_M = .155
 _SIDE_GAP_M = MIN_CENTER_CLEARANCE_M - 2 * _HALF_WIDTH_M
 _ROW_YAW_LIMIT = math.radians(15.)
+_ROW_RESERVE_M = .02
 CLOSE_SPEED_MPS = .06
 CLOSE_YAW_RATE = math.radians(5.)
 
@@ -68,7 +69,9 @@ def layout_clearance_ok(slots):
 
 def compact_path_ok(reference, current, target):
     """A short direct approach may not swap sides or turn across the leader."""
-    side = row_side(reference, current)
+    # A 40 cm target is valid, but the sampled position must still leave
+    # the same reserve required by the prospective movement check.
+    side = row_side(reference, current, reserve_m=_ROW_RESERVE_M)
     return bool(side and side == row_side(reference, target))
 
 
@@ -93,7 +96,7 @@ def compact_commands(poses, commands):
         c, s = math.cos(yaw), math.sin(yaw)
         paths[rid] = [(x + t*(c*vx - s*vy), y + t*(s*vx + c*vy), yaw + t*omega)
                       for t in (0., .2, .4)]
-    if any(row_side(p, q, reserve_m=.02) != side for p in paths[a] for q in paths[b]):
+    if any(row_side(p, q, reserve_m=_ROW_RESERVE_M) != side for p in paths[a] for q in paths[b]):
         return None
     return limited
 

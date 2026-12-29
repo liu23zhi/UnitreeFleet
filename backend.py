@@ -49,7 +49,7 @@ from i18n import tr as _t
 from go2_avoidance import AvoidanceSession, AvoidanceState
 from formation_layout import (
     CLOSE_SPEED_MPS, CLOSE_YAW_RATE, DEFAULT_SPACING_M, MIN_CENTER_CLEARANCE_M,
-    FormationSlot, compact_commands, compact_path_ok, layout_clearance_ok,
+    FormationSlot, compact_commands, compact_path_ok, layout_clearance_ok, row_side,
 )
 from lidar_frames import LidarSourceClock
 from log_archive import LOG_DIR
@@ -78,6 +78,9 @@ _FORMATION_ALIGN_SPEED_MPS = 0.18
 _FORMATION_ALIGN_MIN_SPEED_MPS = 0.12
 _FORMATION_ALIGN_YAW_RATE_RAD_S = 0.25
 _FORMATION_ALIGN_STALL_S = 5.0
+_FORMATION_SETTLE_S = .15
+_FORMATION_SETTLE_DRIFT_M = .01
+_FORMATION_SETTLE_DRIFT_RAD = math.radians(1.)
 _FORMATION_LOG_INTERVAL_S = 1.0
 # Continuous Go2 locomotion is driven over the same virtual-controller topic
 # as the manual joystick.  The one-shot SPORT_CMD.Move stream can keep
@@ -92,6 +95,11 @@ _MCP_MAX_SPEED_MPS = 0.12
 _MCP_MAX_YAW_RATE = math.radians(8.)
 _MCP_MAX_ADJUSTMENT_M = 0.20
 _MCP_MAX_ADJUSTMENT_YAW = math.radians(10.)
+_MCP_ALIGN_BRAKE_M = .015
+_MCP_ALIGN_POSITION_TOLERANCE_M = .02
+_MCP_ALIGN_BRAKE_RAD = math.radians(1.)
+_MCP_ALIGN_YAW_TOLERANCE_RAD = math.radians(1.5)
+_MCP_ALIGN_STALL_S = 1.5
 _FORMATION_ORBIT_CLEARANCE_MARGIN_M = 0.04
 _FORMATION_ORBIT_STEP_RAD = math.radians(10.0)
 _FORMATION_EMERGENCY_CLEARANCE_M = 0.60
@@ -1106,6 +1114,8 @@ class RobotManager(QObject):
 
     def _check_hold_motion(self, state, *, compact=False):
         """Recheck the live group on its asyncio thread, including after awaits."""
+        if state.get("stop_failed"):
+            raise RuntimeError(_t("停车指令未完整提交，请现场确认设备状态。"))
         ids = state["robot_ids"]
         if (state is not self._manual_hold_state
                 or self._manual_hold_calibration(ids) is not state["calibration"]
@@ -1132,7 +1142,8 @@ class RobotManager(QObject):
 
         ids = tuple(dict.fromkeys(robot_ids))
         state = self._manual_hold_state
-        if (state is None or state.get("pose_gap") or tuple(state["robot_ids"]) != ids
+        if (state is None or state.get("pose_gap") or state.get("stop_failed")
+                or tuple(state["robot_ids"]) != ids
                 or not self._hold_feedback_fresh(state, self._loop.time())
                 or not self.motion_context_current(state["motion_tickets"])
                 or self._motion.intent(("hold", "manual")) != state["intent"]):
@@ -1521,6 +1532,8 @@ class RobotManager(QObject):
     def start_manual_relative_position_hold(self, robot_ids, reference_id=None, *, formation=None,
                                             mcp_control=False):
         ids = tuple(dict.fromkeys(robot_ids))
+        if formation is not None:
+            formation = self._bind_formation(ids, formation)
         return self._start_in_context(("hold", "manual"), ids,
             lambda tickets, version: self._start_manual_relative_position_hold_async(
                 list(ids), reference_id, expected=tickets, intent=version,
@@ -1567,7 +1580,7 @@ class RobotManager(QObject):
             logger.info(
                 "主界面队形请求沿用活动保持 reference=%s spec=%r",
                 reference_id, spec)
-            return self._submit(self._apply_manual_formation_async(state, spec))
+            return self._submit(self._apply_manual_formation_async(state, self._bind_formation(ids, spec)))
         if ("manual" in self._relative_position_hold_start_tasks
                 or "manual" in self._relative_position_hold_tasks):
             raise RuntimeError(_t("相对位置保持正在启动，请稍后再试"))
@@ -1589,8 +1602,18 @@ class RobotManager(QObject):
         return self.start_manual_relative_position_hold(
             ids, reference_id, formation=spec)
 
+    def _bind_formation(self, ids, spec):
+        # Capture both specific and all-device cancellation before scheduling,
+        # including while a new hold is waiting for its first pose samples.
+        keys = (("formation", tuple(ids)), ("formation", None))
+        return dict(spec, _versions=tuple((k, self._motion.intent(k)) for k in keys))
+
+    def _formation_cancelled(self, spec):
+        return any(self._motion.intent(k) != v for k, v in spec["_versions"])
+
     def cancel_manual_formation(self, robot_ids=None) -> Future:
         ids = None if robot_ids is None else tuple(dict.fromkeys(robot_ids))
+        self._motion.intent(("formation", ids), revoke=True)
         return self._submit(self._cancel_manual_formation_async(ids))
 
     async def _cancel_manual_formation_async(self, robot_ids):
@@ -1602,7 +1625,7 @@ class RobotManager(QObject):
                 None if state is None else state["hold_id"], robot_ids,
                 None if state is None else state["robot_ids"])
             return
-        if state.get("formation_spec") is None:
+        if state.get("formation_spec") is None or not self._formation_cancelled(state["formation_spec"]):
             logger.info("主界面队形取消失败 hold=%s reason=no_active_formation",
                         state["hold_id"])
             return
@@ -1614,6 +1637,7 @@ class RobotManager(QObject):
         state["formation_revision"] = state.get("formation_revision", 0) + 1
         state["formation_result"] = "cancelled"
         state["formation_rebase_pending"] = True
+        self._stop_manual_hold_group(state)
         self.relative_position_status.emit(
             state["hold_id"], _t("已取消自动摆正；保持基准将更新为当前站位。"))
 
@@ -1624,12 +1648,17 @@ class RobotManager(QObject):
                 state.get("hold_id"), spec)
             raise RuntimeError(_t("相对位置保持已停止"))
         self._check_hold_motion(state)
+        if "_versions" not in spec:
+            spec = self._bind_formation(state["robot_ids"], spec)
+        if self._formation_cancelled(spec):
+            raise RuntimeError(_t("控制任务已取消或连接已变化"))
         if state.get("mcp_control") and spec.get("disable_avoidance"):
             raise RuntimeError(_t("MCP 移动要求所有设备的避障均已确认开启。"))
         revision = state.get("formation_revision", 0) + 1
         state["formation_spec"] = spec
         state["formation_revision"] = revision
         state["formation_result"] = None
+        state.pop("formation_error", None)
         state["input"] = None
         logger.info(
             "主界面队形已写入 hold=%s revision=%d mode=%s spec=%r",
@@ -1666,11 +1695,13 @@ class RobotManager(QObject):
         state["last_input_at"] = received
         if "motion_tickets" in state and not self.motion_context_current(state["motion_tickets"]):
             return
+        if state.get("stop_failed"):
+            return False
         if any(axes) and all(math.isfinite(value) and abs(value) <= 1.0 for value in axes):
             state["input"] = (received, *axes)
         else:
             state["input"] = None
-            self._stop_manual_hold_group(state)
+            return self._stop_manual_hold_group(state)
 
     def set_relative_position_hold_paused(self, hold_id: str, robot_id: str,
                                           paused: bool):
@@ -1999,7 +2030,9 @@ class RobotManager(QObject):
                 "formation_avoidance_disabled": set(),
             }
             if calibration is not None:
-                state.update(input=None, moving=False, drive_packets=dict.fromkeys(unique_ids, 0))
+                state.update(input=None, moving=False, stop_failed=False,
+                             drive_packets=dict.fromkeys(unique_ids, 0),
+                             formation_packets=dict.fromkeys(unique_ids, 0))
                 self._manual_hold_state = state
             task = asyncio.create_task(self._run_relative_position_hold(hold_id, state))
             self._relative_position_hold_tasks[hold_id] = task
@@ -2102,6 +2135,11 @@ class RobotManager(QObject):
         except Exception as exc:
             end_reason = str(exc)
             formation = state.get("formation_spec")
+            state["hold_error"] = end_reason
+            if formation is not None:
+                state["formation_spec"] = None
+                state["formation_result"] = "failed"
+                state["formation_error"] = end_reason
             logger.warning(
                 "相对位置保持停止 [%s]: %s devices=%s reference=%s formation=%s "
                 "formation_revision=%r formation_result=%r",
@@ -2159,17 +2197,38 @@ class RobotManager(QObject):
 
     def _stop_manual_hold_group(self, state):
         if not state["moving"]:
-            return
+            return not state.get("stop_failed")
         state["moving"] = False
+        submitted = True
         for rid, pub in state["pubs"].items():
-            if pub.channel.readyState == "open" and self._may_cleanup_motion(state["motion_tickets"][rid]):
-                try:
-                    pub.publish_without_callback(
-                        RTC_TOPIC["WIRELESS_CONTROLLER"],
-                        {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "keys": 0})
-                    self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
-                except Exception:
-                    logger.debug("多机停止指令发送失败", exc_info=True)
+            ticket = state["motion_tickets"][rid]
+            if pub.channel.readyState != "open" or not self._may_cleanup_motion(ticket):
+                submitted = False
+                continue
+            try:
+                receipt = pub.publish_without_callback(
+                    RTC_TOPIC["WIRELESS_CONTROLLER"],
+                    {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0, "keys": 0})
+                if receipt is False:
+                    submitted = False
+            except Exception:
+                logger.debug("多机摇杆归零失败", exc_info=True)
+                submitted = False
+            # Still attempt the independent brake after a failed neutral packet.
+            if pub.channel.readyState != "open" or not self._may_cleanup_motion(ticket):
+                submitted = False
+                continue
+            try:
+                receipt = self._send_precision_command(pub, SPORT_CMD["StopMove"], {})
+                if receipt is False or pub.channel.readyState != "open":
+                    submitted = False
+            except Exception:
+                logger.debug("多机停止指令发送失败", exc_info=True)
+                submitted = False
+        if not submitted:
+            state["stop_failed"] = True
+            state["hold_error"] = _t("停车指令未完整提交，请现场确认设备状态。")
+        return submitted
 
     def _auto_correction_allowed(self, state):
         """Whether an idle, still-calibrated hold may consume passive LiDAR data."""
@@ -2416,6 +2475,10 @@ class RobotManager(QObject):
         ids = state["robot_ids"]
         leader = state["reference_id"]
         remote = state.get("mcp_control", False)
+        brake_yaw = _MCP_ALIGN_BRAKE_RAD if remote else _FORMATION_ALIGN_YAW_TOLERANCE_RAD
+        settled_yaw = _MCP_ALIGN_YAW_TOLERANCE_RAD if remote else brake_yaw
+        stall_limit = min(_FORMATION_ALIGN_STALL_S, _MCP_ALIGN_STALL_S) if remote else _FORMATION_ALIGN_STALL_S
+        progress_step = .004 if remote else .01
         pubs = state["pubs"]
         calibration = state["calibration"]
 
@@ -2425,9 +2488,11 @@ class RobotManager(QObject):
                 for rid in ids
             }
 
-        def publish_drive(rid, payload):
+        def publish_drive(rid, payload, spec=None):
             # The SDK normally returns None, even when a closed channel drops
             # the packet. Count local submissions only, never device ACKs.
+            if spec is not None and self._formation_cancelled(spec):
+                return  # cancellation may arrive after the tick but before dispatch
             pub = pubs[rid]
             if pub.channel.readyState != "open":
                 raise RuntimeError(_t("相对位置保持设备连接已变化"))
@@ -2435,7 +2500,7 @@ class RobotManager(QObject):
             if receipt is False or pub.channel.readyState != "open":
                 raise RuntimeError(_t("保持移动指令未能提交，已停止整组移动。"))
             if any(payload[k] for k in ("lx", "ly", "rx")):
-                state["drive_packets"][rid] += 1
+                state["drive_packets" if spec is None else "formation_packets"][rid] += 1
 
         async def set_formation_avoidance(disabled):
             active = set(state.get("formation_avoidance_disabled") or ())
@@ -2496,6 +2561,7 @@ class RobotManager(QObject):
         formation_deadline = 0.0
         formation_progress_at = 0.0
         formation_start_poses = {}
+        settling = None
         compact_layout = False
         formation_clearance_recovering = False
         formation_waiting = False
@@ -2505,6 +2571,8 @@ class RobotManager(QObject):
 
         while True:
             await asyncio.sleep(_FORMATION_JOYSTICK_INTERVAL_S)
+            if state["stop_failed"]:
+                raise RuntimeError(state["hold_error"])
             now = loop.time()
             context_ok = self.motion_context_current(state["motion_tickets"])
             intent_ok = self._motion.intent(("hold", state["hold_id"])) == state["intent"]
@@ -2605,6 +2673,9 @@ class RobotManager(QObject):
                     state["hold_id"],
                     _t("手动输入优先，已取消自动摆正；保持基准将更新为当前站位。"))
             if formation is not None and not input_active:
+                if self._formation_cancelled(formation):
+                    await self._cancel_manual_formation_async(tuple(ids))
+                    continue
                 self._check_hold_motion(state)
                 straighten = formation.get("mode") == "straighten"
                 if formation_revision != active_formation_revision:
@@ -2670,11 +2741,20 @@ class RobotManager(QObject):
                     compact_layout = len(ids) == 2 and any(
                         min(math.dist(poses_now[rid][:2], reference_now[:2]), math.hypot(x, y))
                         < DEFAULT_SPACING_M for rid, (x, y, _) in active_formation_slots.items())
+                    # A 5 cm deadband swallows most of a 7 cm adjustment. Keep
+                    # the wider stopping band at the compact clearance boundary.
+                    brake_distance = settled_distance = _FORMATION_ALIGN_POSITION_TOLERANCE_M
+                    if remote and (not compact_layout or all(
+                            row_side((0., 0., 0.), slot, reserve_m=_FORMATION_ALIGN_POSITION_TOLERANCE_M)
+                            for slot in active_formation_slots.values())):
+                        brake_distance = _MCP_ALIGN_BRAKE_M
+                        settled_distance = _MCP_ALIGN_POSITION_TOLERANCE_M
                     if (remote or compact_layout) and formation.get("disable_avoidance"):
                         raise RuntimeError(_t("MCP 移动要求所有设备的避障均已确认开启。"))
                     await set_formation_avoidance(bool(formation.get("disable_avoidance")))
                     if (state.get("formation_revision") != formation_revision
-                            or state.get("formation_spec") is not formation or state.get("input")):
+                            or state.get("formation_spec") is not formation or state.get("input")
+                            or self._formation_cancelled(formation)):
                         continue
                     self._check_hold_motion(state, compact=compact_layout)
                     current_monotonic = time.monotonic()
@@ -2686,6 +2766,7 @@ class RobotManager(QObject):
                     formation_best = None
                     formation_progress_at = current_monotonic
                     formation_start_poses = poses_now
+                    settling = None
                     formation_clearance_recovering = False
                     maximum_distance = 0.0
                     maximum_yaw = 0.0
@@ -2766,6 +2847,10 @@ class RobotManager(QObject):
                     if not all(compact_path_ok(reference_pose, poses[rid], target)
                                for rid, target in targets.items()):
                         raise RuntimeError(_t("近距横排间距、朝向或所在侧不符，已停止整组移动。"))
+                elif len(ids) == 2 and closest_pair[2] < DEFAULT_SPACING_M:
+                    # An ordinary layout must not silently enter the compact
+                    # corridor at its original speed or with avoidance disabled.
+                    raise RuntimeError(_t("近距横排间距、朝向或所在侧不符，已停止整组移动。"))
                 if straighten and ((not compact_layout and closest_pair[2] < DEFAULT_SPACING_M)
                                    or any(math.dist(poses[r][:2], formation_start_poses[r][:2])
                                           > _FORMATION_ALIGN_POSITION_TOLERANCE_M for r in ids)):
@@ -2866,11 +2951,33 @@ class RobotManager(QObject):
                 opening_row = (compact_layout and closest_pair[2] < DEFAULT_SPACING_M
                                and not straighten and all(math.hypot(x, y) >= DEFAULT_SPACING_M
                                                          for x, y, _ in active_formation_slots.values()))
-                if (maximum_distance <= _FORMATION_ALIGN_POSITION_TOLERANCE_M
-                        and not opening_row and (compact_layout or closest_pair[2] >= DEFAULT_SPACING_M)
-                        and maximum_yaw <= _FORMATION_ALIGN_YAW_TOLERANCE_RAD):
-                    self._stop_manual_hold_group(state)
-                    await set_formation_avoidance(False)
+                # Leave a small noise margin between the first braking sample
+                # and the final check. The group never drives again to settle.
+                in_tolerance = (maximum_distance <= (brake_distance if settling is None else settled_distance)
+                                and not opening_row and (compact_layout or closest_pair[2] >= DEFAULT_SPACING_M)
+                                and maximum_yaw <= (brake_yaw if settling is None else settled_yaw))
+                if settling is not None and (not in_tolerance or any(
+                        math.dist(poses[r][:2], settling["poses"][r][:2]) > _FORMATION_SETTLE_DRIFT_M
+                        or abs(math.remainder(poses[r][2] - settling["poses"][r][2], math.tau))
+                            > _FORMATION_SETTLE_DRIFT_RAD for r in ids)):
+                    raise RuntimeError(_t("停车后队形仍有变化，请核对实际站位。"))
+                if in_tolerance and now <= formation_deadline:
+                    if settling is None:
+                        # A single in-tolerance frame can be a transient or a
+                        # stale peer. Stop first; never resume this adjustment.
+                        if not self._stop_manual_hold_group(state):
+                            raise RuntimeError(_t("停车指令未完整提交，请现场确认设备状态。"))
+                        settling = {"poses": poses, "stopped": loop.time()}
+                        await set_formation_avoidance(False)
+                        continue
+                    stamps = state["pose_times"]
+                    if min(stamps.values()) <= settling["stopped"]:
+                        continue
+                    first = settling.setdefault("first", dict(stamps))
+                    if any(stamps[r] - first[r] < _FORMATION_SETTLE_S for r in ids):
+                        continue
+                    if self._formation_cancelled(formation):
+                        continue
                     offsets = {
                         leader: (poses[leader][0], poses[leader][1], 0.0, poses[leader][2])
                     }
@@ -2909,11 +3016,13 @@ class RobotManager(QObject):
                         state["hold_id"], _t("自动摆正完成，已建立新的队形。"))
                     continue
                 metric = maximum_distance + 0.3 * maximum_yaw
-                improved = formation_best is None or metric < formation_best - 0.01
+                # MCP's entire adjustment budget is 5 s. A shorter watchdog
+                # catches dead zones, including after a partial side step.
+                improved = formation_best is None or metric < formation_best - progress_step
                 if improved:
                     formation_best = metric
                     formation_progress_at = current_monotonic
-                stalled = current_monotonic - formation_progress_at > _FORMATION_ALIGN_STALL_S
+                stalled = current_monotonic - formation_progress_at > stall_limit
                 timed_out = now > formation_deadline
                 if stalled or timed_out:
                     progress_age = current_monotonic - formation_progress_at
@@ -2965,12 +3074,11 @@ class RobotManager(QObject):
                     approach = compact_layout and not straighten
                     commands[rid] = formation_velocity(
                         poses[rid], target,
-                        position_tolerance=(_FORMATION_ALIGN_POSITION_TOLERANCE_M
-                                            if direct_target else _FORMATION_WAYPOINT_TOLERANCE_M),
-                        yaw_tolerance=math.radians(1.) if approach else _FORMATION_ALIGN_YAW_TOLERANCE_RAD,
+                        position_tolerance=brake_distance if direct_target else _FORMATION_WAYPOINT_TOLERANCE_M,
+                        yaw_tolerance=math.radians(1.) if approach else brake_yaw,
                         max_speed=(CLOSE_SPEED_MPS if compact_layout else
                                    _MCP_MAX_SPEED_MPS if remote else _FORMATION_ALIGN_SPEED_MPS),
-                        min_speed=0. if compact_layout else _FORMATION_ALIGN_MIN_SPEED_MPS,
+                        min_speed=0. if compact_layout or remote else _FORMATION_ALIGN_MIN_SPEED_MPS,
                         max_yaw_rate=(CLOSE_YAW_RATE if compact_layout else
                                       _MCP_MAX_YAW_RATE if remote else _FORMATION_ALIGN_YAW_RATE_RAD_S),
                     )
@@ -3011,8 +3119,7 @@ class RobotManager(QObject):
                     if not self._motion.dispatch(
                             self._group_dispatch_set(state["motion_tickets"]),
                             self._motion_conn,
-                            lambda pub=pubs[rid], payload=payload: pub.publish_without_callback(
-                                RTC_TOPIC["WIRELESS_CONTROLLER"], payload),
+                            partial(publish_drive, rid, payload, formation),
                             intent=(("hold", state["hold_id"]), state["intent"])):
                         logger.warning(
                             "主界面队形指令被拒绝 reference=%s hold=%s robot=%s command=%r "
@@ -3034,6 +3141,11 @@ class RobotManager(QObject):
                 formation_best = None
                 formation_waiting = False
                 await set_formation_avoidance(False)
+                # Releasing the joystick or replacing a layout during a slow
+                # avoidance restore supersedes the pre-await input sample.
+                if state["input"] is not control or state["formation_spec"] is not None:
+                    continue
+                current_monotonic = time.monotonic()
                 if state.pop("formation_rebase_pending", False):
                     current_poses = map_poses(state["latest_poses"])
                     offsets = {
@@ -4483,7 +4595,7 @@ class RobotManager(QObject):
 
     @staticmethod
     def _send_precision_command(pub, api_id: int, parameter=None):
-        pub.publish_without_callback(
+        return pub.publish_without_callback(
             RTC_TOPIC["SPORT_MOD"],
             {
                 "header": {"identity": {

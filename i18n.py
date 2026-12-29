@@ -431,6 +431,8 @@ _EN: dict[str, str] = {
     "近距横排间距、朝向或所在侧不符，已停止整组移动。": "Spacing, headings or sides changed. Group movement stopped.",
     "近距横排预计净空不足，已停止整组移动。": "Insufficient predicted clearance. Group movement stopped.",
     "保持移动指令未能提交，已停止整组移动。": "A drive command could not be submitted. Group movement stopped.",
+    "停车后队形仍有变化，请核对实际站位。": "Formation changed after braking. Check the actual positions.",
+    "停车指令未完整提交，请现场确认设备状态。": "Some stop commands were not submitted. Check the robots on site.",
     "点云校准": "Calibrate point clouds",
     "已校准": "Calibrated",
     "请先校准当前选中的所有 Go2": "Calibrate all selected Go2 robots first.",

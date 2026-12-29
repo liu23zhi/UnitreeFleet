@@ -189,6 +189,229 @@ class FormationAlignmentTests(unittest.TestCase):
         self.assertEqual(startup.result(timeout=2), "manual")
         return self.manager._manual_hold_state
 
+    def _closing_row(self, left=.54, target=.40):
+        self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")
+        start = (0., left - 1., 0.)
+        state = self._hold(follower=start, mcp=True)
+        layout = {"reference": (0., 0., 0.), "follower": (0., target, 0.)}
+        self.manager.start_manual_formation(self.ids, layout=layout).result(1)
+        self.assertTrue(self._wait_until(lambda: bool(self._moves("follower")), follower=start))
+        return state
+
+    def _assert_group_stopped(self, state):
+        self.assertEqual(state["formation_result"], "failed")
+        self.assertEqual(state["formation_error"], state["hold_error"])
+        self.assertIsNone(state["formation_spec"])
+        self.assertFalse(state["moving"])
+        for rid in self.ids:
+            self.assertEqual(self._moves(rid)[-1], {"x": 0., "y": 0., "z": 0.})
+
+    def test_close_row_with_asymmetric_feedback_settles_after_both_update(self):
+        self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")
+        x, y, yaw = -.025, -.48, math.radians(3.5)
+        state = self._hold(follower=(x, y, yaw), mcp=True)
+        layout = {"reference": (0., 0., 0.), "follower": (0., .40, 0.)}
+        self.manager.start_manual_formation(self.ids, layout=layout).result(1)
+        start = previous = time.monotonic()
+        next_reference = start
+        first_zero = None
+        while time.monotonic() - start < 4 and state["formation_spec"] is not None:
+            now = time.monotonic()
+            dt, previous = min(.05, now - previous), now
+            moves = self._moves("follower")
+            if moves:
+                cmd = moves[-1]
+                self.assertLessEqual(math.hypot(cmd["x"], cmd["y"]), .0600001)
+                self.assertLessEqual(abs(cmd["z"]), math.radians(5.00001))
+                if not any(cmd.values()):
+                    first_zero = first_zero or now
+                self.assertTrue(first_zero is None or not any(cmd.values()))
+                x += dt * (cmd["x"] * math.cos(yaw) - cmd["y"] * math.sin(yaw))
+                y += dt * (cmd["x"] * math.sin(yaw) + cmd["y"] * math.cos(yaw))
+                yaw += dt * cmd["z"]
+            if now >= next_reference:
+                self._publish_pose("reference")
+                next_reference = now + .07
+            self._publish_pose("follower", x, y, yaw)
+            time.sleep(.01)
+        self.assertEqual(state["formation_result"], "aligned")
+        self.assertIsNotNone(first_zero)
+        self.assertEqual(state["drive_packets"], dict.fromkeys(self.ids, 0))
+        self.assertEqual(state["formation_packets"], {
+            "reference": 0, "follower": sum(any(cmd.values()) for cmd in self._moves("follower"))})
+        self.assertGreaterEqual(time.monotonic() - first_zero, .14)
+        self.assertGreaterEqual(1 + y, .42)
+        self.assertLessEqual(math.hypot(x, 1 + y - .40), .05)
+        self.assertLessEqual(abs(yaw), math.radians(3.))
+
+    def test_close_row_single_good_frame_then_drift_cannot_report_arrival_or_restart(self):
+        state = self._closing_row()
+        self.assertTrue(self._wait_until(lambda: not state["moving"], follower=(0., -.554, 0.)))
+        count = len(self._moves("follower"))
+        self.assertIsNone(state["formation_result"])
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.46, 0.)))
+        self._assert_group_stopped(state)
+        self.assertEqual(len(self._moves("follower")), count)
+
+    def test_close_row_one_frozen_peer_cannot_confirm_settling(self):
+        state = self._closing_row()
+        deadline = time.monotonic() + 1.
+        while self.manager._manual_hold_state and time.monotonic() < deadline:
+            self._publish_pose("follower", 0., -.554)
+            time.sleep(.01)
+        self.assertIsNone(self.manager._manual_hold_state)
+        self._assert_group_stopped(state)
+
+    def test_fine_adjustment_leaves_room_for_millimetre_noise_after_braking(self):
+        state = self._closing_row(left=.59, target=.66)
+        count = len(self._moves("follower"))
+        # At 18 mm from goal, keep approaching. Brake inside 15 mm.
+        self.assertTrue(self._wait_until(lambda: len(self._moves("follower")) > count,
+                                         follower=(0., -.358, math.radians(1.2))))
+        self.assertTrue(state["moving"])
+        self.assertTrue(self._wait_until(lambda: not state["moving"],
+                                         follower=(0., -.354, math.radians(.9))))
+        count = len(self._moves("follower"))
+        # A 2 mm, 0.3 degree change remains inside the final tolerances.
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "aligned",
+                                         follower=(0., -.356, math.radians(1.2))))
+        self.assertEqual(len(self._moves("follower")), count)
+
+    def test_arrival_tolerance_cannot_consume_the_close_row_reserve(self):
+        state = self._closing_row()
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.59, 0.)))
+        self._assert_group_stopped(state)
+
+    def test_ordinary_alignment_stops_if_an_update_enters_the_compact_corridor(self):
+        state = self._closing_row(left=.90, target=.80)
+        before = len(self._moves("follower"))
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.218, 0.)))
+        self._assert_group_stopped(state)
+        self.assertFalse(any(any(cmd.values()) for cmd in self._moves("follower")[before:]))
+
+    def test_cancel_pending_layout_during_handshake_does_not_arm_it_later(self):
+        self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")
+        layout = {"reference": (0., 0., 0.), "follower": (0., .40, 0.)}
+        startup = self.manager.start_manual_formation(self.ids, layout=layout)
+        self._wait_for_subscriptions()
+        self.manager.cancel_manual_formation(self.ids).result(1)
+        self._publish_pose("reference")
+        self._publish_pose("follower", 0., -.46)
+        self.assertEqual(startup.result(1), "manual")
+        state = self.manager._manual_hold_state
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "cancelled",
+                                         follower=(0., -.46, 0.)))
+        self.assertFalse(self._wireless("follower"))
+
+    def test_cancel_active_layout_neutralizes_before_completion_and_does_not_replay(self):
+        state = self._closing_row()
+        self.manager.cancel_manual_formation().result(1)
+        self.assertEqual(state["formation_result"], "cancelled")
+        for rid in self.ids:
+            self.assertEqual(self._moves(rid)[-1], {"x": 0., "y": 0., "z": 0.})
+        count = len(self._moves("follower"))
+        self._wait_until(lambda: False, follower=(0., -.46, 0.), timeout=.15)
+        self.assertEqual(len(self._moves("follower")), count)
+
+    def test_stalled_row_stops_without_reporting_success(self):
+        with patch("backend._FORMATION_ALIGN_STALL_S", .15):
+            state = self._closing_row()
+            self.assertTrue(self._wait_until(lambda: state["formation_result"] == "stalled",
+                                             follower=(0., -.46, 0.)))
+        self.assertFalse(state["moving"])
+        self.assertEqual(self._moves("follower")[-1], {"x": 0., "y": 0., "z": 0.})
+
+    def test_compact_layout_does_not_swap_sides(self):
+        self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")
+        state = self._hold(follower=(0., -.46, 0.))
+        layout = {"reference": (0., 0., 0.), "follower": (0., -.50, 0.)}
+        self.manager.start_manual_formation(self.ids, layout=layout).result(1)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.46, 0.)))
+        self.assertEqual(state["formation_result"], "failed")
+        self.assertFalse(self._wireless("follower"))
+
+    def test_rejected_layout_packet_stops_the_whole_group(self):
+        state = self._closing_row()
+        pub = state["pubs"]["follower"]
+        submit = pub.publish_without_callback
+        def reject_nonzero(topic, payload, *args):
+            if topic == RTC_TOPIC["WIRELESS_CONTROLLER"] and payload["lx"]:
+                return False
+            return submit(topic, payload, *args)
+        with patch.object(pub, "publish_without_callback", side_effect=reject_nonzero):
+            self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                             follower=(0., -.46, 0.)))
+        self._assert_group_stopped(state)
+        self.assertEqual(state["formation_packets"]["follower"],
+                         sum(any(cmd.values()) for cmd in self._moves("follower")))
+
+    def test_failed_neutral_still_attempts_stop_and_does_not_report_arrival(self):
+        state = self._closing_row()
+        pub = state["pubs"]["follower"]
+        submit = pub.publish_without_callback
+        def fail_neutral(topic, payload, *args):
+            if topic == RTC_TOPIC["WIRELESS_CONTROLLER"] and not any(payload.values()):
+                raise RuntimeError("neutral failed")
+            return submit(topic, payload, *args)
+        with patch.object(pub, "publish_without_callback", side_effect=fail_neutral):
+            self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                             follower=(0., -.554, 0.)))
+        self.assertEqual(state["formation_result"], "failed")
+        self.assertTrue(any(topic == RTC_TOPIC["SPORT_MOD"] and
+                            data["header"]["identity"]["api_id"] == SPORT_CMD["StopMove"]
+                            for topic, data, *_ in pub.published))
+
+    def test_brake_failure_is_returned_to_caller_and_disables_future_motion(self):
+        state = self._hold()
+        self.manager.update_manual_relative_position_input(self.ids, 0., .1, 0.).result(1)
+        self.assertTrue(self._wait_until(lambda: state["moving"]))
+        pub = state["pubs"]["follower"]
+        submit = pub.publish_without_callback
+
+        def reject_brake(topic, payload, *args):
+            if topic == RTC_TOPIC["SPORT_MOD"] and payload["header"]["identity"]["api_id"] == SPORT_CMD["StopMove"]:
+                return False
+            return submit(topic, payload, *args)
+
+        with patch.object(pub, "publish_without_callback", side_effect=reject_brake):
+            result = self.manager.update_manual_relative_position_input(self.ids, 0., 0., 0.).result(1)
+        self.assertIs(result, False)
+        self.assertTrue(state["stop_failed"])
+        self.assertIsNone(self.manager.manual_relative_slots(self.ids))
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None))
+        self.assertTrue(state["hold_error"])
+        self.assertEqual(self._moves("reference")[-1], {"x": 0., "y": 0., "z": 0.})
+        self.assertEqual(self._moves("follower")[-1], {"x": 0., "y": 0., "z": 0.})
+
+    def test_release_during_avoidance_restore_cannot_replay_manual_input(self):
+        entered, resume = threading.Event(), threading.Event()
+
+        async def delayed_restore(ids, enabled, **kwargs):
+            if enabled:
+                entered.set()
+                await asyncio.to_thread(resume.wait, 2.)
+            return set(ids)
+
+        with patch.object(self.manager, "_set_formation_avoidance", side_effect=delayed_restore):
+            state = self._hold()
+            layout = {"reference": (0., 0., 0.), "follower": (0., .80, 0.)}
+            self.manager.start_manual_formation(self.ids, layout=layout, disable_avoidance=True).result(1)
+            self.assertTrue(self._wait_until(lambda: state["moving"]))
+            self.manager.update_manual_relative_position_input(self.ids, 0., .25, 0.).result(1)
+            try:
+                self.assertTrue(entered.wait(1))
+                self.manager.update_manual_relative_position_input(self.ids, 0., 0., 0.).result(1)
+                counts = [len(self._moves(rid)) for rid in self.ids]
+            finally:
+                resume.set()
+            self.assertTrue(self._wait_until(lambda: not state.get("formation_rebase_pending")))
+            self.assertEqual([len(self._moves(rid)) for rid in self.ids], counts)
+            self.assertEqual(state["drive_packets"], dict.fromkeys(self.ids, 0))
+
     def test_straighten_has_no_translation_and_stops_on_drift(self):
         initial = (0., 0., math.radians(7.))
         self._hold(follower=initial)

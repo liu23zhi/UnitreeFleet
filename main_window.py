@@ -2844,6 +2844,9 @@ class MainWindow(QMainWindow):
         self._status_timer.setInterval(2000)
         self._status_timer.timeout.connect(self._refresh_statusbar)
         self._status_timer.start()
+        self._message_timer = QTimer(self)
+        self._message_timer.setSingleShot(True)
+        self._message_timer.timeout.connect(self._sb_cmd_lbl.clear)
         self._refresh_mcp_status()
 
         self._manager.command_result.connect(self._on_command_result_sb)
@@ -3134,17 +3137,17 @@ class MainWindow(QMainWindow):
             self._sb_cmd_lbl.setText(tr("✓ {name} 指令成功", name=name))
         else:
             self._sb_cmd_lbl.setText(f"✗ {name}: {msg[:50]}")
-        QTimer.singleShot(3000, lambda: self._sb_cmd_lbl.setText(""))
+        self._message_timer.start(3000)
 
     def _on_status_change_sb(self, robot_id: str, status: str, msg: str):
         robot = self._manager.get_robot(robot_id)
         name  = robot.name if robot else robot_id
         if status == STATUS_ERROR:
             self._sb_cmd_lbl.setText(f"⚠ {name}: {msg[:50]}")
-            QTimer.singleShot(6000, lambda: self._sb_cmd_lbl.setText(""))
+            self._message_timer.start(6000)
         elif status == STATUS_CONNECTED:
             self._sb_cmd_lbl.setText(tr("✓ {name} 已连接", name=name))
-            QTimer.singleShot(3000, lambda: self._sb_cmd_lbl.setText(""))
+            self._message_timer.start(3000)
 
     def changeEvent(self, event):
         """窗口失焦时释放所有按键，防止机器人在后台继续移动。"""
@@ -3156,6 +3159,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         logger.info("应用关闭，断开所有连接")
+        self._message_timer.stop()
+        self._status_timer.stop()
         try:
             self._mcp.shutdown()
         except OSError:

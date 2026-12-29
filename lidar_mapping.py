@@ -30,6 +30,7 @@ _GO2_STANDING_HEIGHT_M = 0.40
 _RECIPROCAL_PROMOTION_TRANSLATION_M = 0.05
 _RECIPROCAL_PROMOTION_HEIGHT_M = 0.03
 _RECIPROCAL_PROMOTION_YAW_RAD = math.radians(2.0)
+_RECENT_CELL_LIMIT = 256
 # Raised structure breaks near-ties in floor-supported fits.  Keep this weight
 # small: one localized tall object must not outrank globally supported floor
 # evidence, even when the high-return score of that object is much larger.
@@ -1663,7 +1664,7 @@ class PlanarPosePreview:
     reciprocal: bool = False
 
 
-def _fit_recent_structure(source, target, seed):
+def _fit_recent_structure(source, target, seed, *, sigmas=(.21, .12, .075)):
     """Refine XY and yaw symmetrically, so a denser map cannot dictate the fit."""
     pose = seed
 
@@ -1674,7 +1675,7 @@ def _fit_recent_structure(source, target, seed):
 
     # A single nearest cell switches abruptly at voxel boundaries. Start with
     # broad correspondences, then narrow the kernel to one projected cell.
-    for sigma in (.21, .12, .075):
+    for sigma in sigmas:
         for _ in range(18):
             squared = squared_distances(pose)
             i, j = np.where(squared < (2.5 * sigma) ** 2)
@@ -1717,6 +1718,121 @@ def estimate_recent_planar_pose(source_points, target_points, robot_centers):
     return preview.poses[0] if preview.poses else None
 
 
+@dataclass(frozen=True)
+class _RepeatedOffset:
+    vector: np.ndarray
+    votes: int
+    dominates_match: bool
+    distinct: bool
+
+
+def _recent_repeat_offsets(xy, matched, cell):
+    """Estimate repeat spacing from one view, independently of the other."""
+    differences = xy[:, None, :] - xy[None, :, :]
+    votes = differences[np.triu_indices(len(xy), k=1)]
+    # Reuse the coarse search's 40 cm mode separation to exclude local pairs.
+    votes = votes[np.linalg.norm(votes, axis=1) >= .40]
+    if not len(votes) or not matched.any():
+        return []
+    bins = np.rint(votes / cell).astype(np.int64)
+    # A shift and its inverse have the same pitch. Canonicalize after
+    # rounding to avoid splitting a vertical row at x = 0.
+    flip = (bins[:, 0] < 0) | ((bins[:, 0] == 0) & (bins[:, 1] < 0))
+    bins[flip] *= -1
+    votes[flip] *= -1
+    keys = bins[:, 0] * (np.ptp(bins[:, 1]) + 1) + bins[:, 1]
+    labels, counts = np.unique(keys, return_counts=True)
+
+    def residuals(shift):
+        return (differences[:, :, 0] - shift[0]) ** 2 + (differences[:, :, 1] - shift[1]) ** 2
+
+    peaks = []
+    for label in labels[np.argsort(counts)[-12:]]:
+        nearby = residuals(np.median(votes[keys == label], axis=0)) < cell ** 2
+        if np.count_nonzero(nearby) < 8:
+            continue
+        shift = np.median(differences[nearby], axis=0)
+        squared = residuals(shift)
+        # Dense surfaces match arbitrary shifts too. The annulus (r, 2r) has
+        # 12 times the area of the disk of radius r/2. Demand at least twice
+        # the background density, or four times for a direction constraint.
+        peak = np.count_nonzero(squared < (.5 * cell) ** 2)
+        background = np.count_nonzero((squared >= cell ** 2) & (squared < (2 * cell) ** 2))
+        if peak < 8 or 6 * peak < background:
+            continue
+        pairs = squared < .10 ** 2
+        covered = pairs.any(axis=0) | pairs.any(axis=1)
+        dominates = np.mean(covered[matched]) >= .85
+        distinct = 3 * peak >= background and np.mean(covered) >= .40
+        if dominates or distinct:
+            peaks.append(_RepeatedOffset(shift, peak, dominates, distinct))
+    return sorted(peaks, key=lambda item: -item.votes)
+
+
+def _repeating_recent_structure(source, target, pose, cell):
+    """Veto a period shift or a rotation contradicted by both visible rows."""
+    a, b = _transform_points(source, pose)[:, :2], target[:, :2]
+    # Only landmarks that actually coincide can disambiguate the fit.
+    common = ((a[:, None, 0] - b[:, 0]) ** 2 + (a[:, None, 1] - b[:, 1]) ** 2) < .12 ** 2
+    first = _recent_repeat_offsets(a, common.any(axis=1), cell)
+    second = _recent_repeat_offsets(b, common.any(axis=0), cell)
+    if not first or not second:
+        return False
+
+    def difference(p, q):
+        return min(math.dist(p.vector, q.vector), math.dist(p.vector, -q.vector))
+
+    agrees = False
+    for p in first:
+        for q in second:
+            if difference(p, q) < .10:
+                if p.dominates_match and q.dominates_match:
+                    return True  # Opposite crops may match one whole object out of phase.
+                agrees = True
+    # A false fit may rotate one row to partially match an unrelated object.
+    # Only challenge its yaw if both dominant pitches are sharp, have the
+    # same length and have no compatible direction in the other view.
+    p, q = first[0], second[0]
+    return (not agrees and p.distinct and q.distinct
+            and abs(np.linalg.norm(p.vector) - np.linalg.norm(q.vector)) < cell
+            and difference(p, q) > 2 * cell)
+
+
+def _recent_structure_sample(cells, limit=_RECENT_CELL_LIMIT):
+    """Cover the visible structure without growing the pairwise fit matrix."""
+    if len(cells) <= limit:
+        return cells
+    # The voxel representatives are ordered by subcell offset. A regular
+    # stride in that order can leave different holes in two dense views and
+    # bias even a reciprocal fit. Bound the selection pool, then repeatedly
+    # cover the point farthest from any previously selected cell.
+    pool = _registration_sample(cells, 8 * limit)
+    xy = pool[:, :2]
+    index = np.argmax(np.sum((xy - xy.mean(axis=0)) ** 2, axis=1))
+    nearest = np.full(len(pool), np.inf)
+    selected = np.empty(limit, dtype=np.intp)
+    for i in range(limit):
+        selected[i] = index
+        squared = (xy[:, 0] - xy[index, 0]) ** 2 + (xy[:, 1] - xy[index, 1]) ** 2
+        np.minimum(nearest, squared, out=nearest)
+        index = np.argmax(nearest)
+    return pool[selected]
+
+
+def _refine_dense_recent_pose(source, target, initial, anchor, cell):
+    """Fine-scale fit within the winning mode, never a new candidate search."""
+    refined = _fit_recent_structure(source, target, initial, sigmas=(cell / 2,))
+    if refined is None or abs(math.remainder(refined[3] - initial[3], math.tau)) > math.radians(3):
+        return None
+    before = _transform_points(anchor[None], initial)[0]
+    after = _transform_points(anchor[None], refined)[0]
+    if math.dist(before, after) > .10:
+        return None
+    old_score = _registration_overlap(_transform_points(source, initial), target, .22)
+    new_score = _registration_overlap(_transform_points(source, refined), target, .22)
+    return refined if new_score >= old_score else initial
+
+
 def _recent_planar_preview(source_points, target_points, robot_centers):
     """Return a rejection stage without exposing raw scans or device details."""
     import cv2
@@ -1728,6 +1844,7 @@ def _recent_planar_preview(source_points, target_points, robot_centers):
     centers = _as_points(robot_centers)
     if centers.shape != (2, 3):
         return reject("缺少双机中心位置")
+    cell = .075
     structures = []
     for role, raw, center in zip(("跟随机", "基准机"), (source_points, target_points), centers):
         points = _as_points(raw)
@@ -1740,7 +1857,6 @@ def _recent_planar_preview(source_points, target_points, robot_centers):
         raised[:, 2] = 0.
         # The first return in a cell depends on packet order. Pick the measured
         # point nearest its cell center, then break ties by XY for repeatability.
-        cell = .075
         offset = (raised[:, :2] / cell) % 1.0 - .5
         center_distance = np.sum(offset * offset, axis=1)
         order = np.lexsort((raised[:, 1], raised[:, 0], center_distance))
@@ -1750,7 +1866,7 @@ def _recent_planar_preview(source_points, target_points, robot_centers):
         if np.linalg.eigvalsh(np.cov(xy[:, :2].T))[0] < .08:
             return reject(f"{role}离地结构横向覆盖不足")
         # Bound the pairwise distance matrix even on large live maps.
-        structures.append(_registration_sample(xy, 256))
+        structures.append(_recent_structure_sample(xy))
 
     def best(source, target, anchor):
         seeds, _ = _registration_seeds(cv2, source[:, :2], target[:, :2], limit=8)
@@ -1778,23 +1894,39 @@ def _recent_planar_preview(source_points, target_points, robot_centers):
     forward, reason = best(*structures, centers[0])
     if forward is None:
         return reject("正向配准" + reason)
-    if not go2_centers_separated(forward, *centers):
-        return reject("正向配准两机中心过近")
     reverse, reason = best(*structures[::-1], centers[1])
     if reverse is None:
         return reject("反向配准" + reason)
-    if not go2_centers_separated(reverse, *centers[::-1]):
-        return reject("反向配准两机中心过近")
     # A small rotation around one center can still move the other center.
     # Require the same closure bound regardless of the selected reference.
     def closure(center, first, second):
         moved = _transform_points(center[None], first)
         return math.dist(_transform_points(moved, second)[0], center)
 
-    shift = max(closure(centers[0], forward, reverse), closure(centers[1], reverse, forward))
-    angle = abs(math.remainder(forward[3] + reverse[3], math.tau))
-    if shift > _RECIPROCAL_PROMOTION_TRANSLATION_M or angle > _RECIPROCAL_PROMOTION_YAW_RAD:
-        return reject(f"双向回环偏差过大（{shift * 100:.2f} cm、{math.degrees(angle):.2f}°）")
+    def pair_problem(forward, reverse):
+        if not go2_centers_separated(forward, *centers):
+            return "正向配准两机中心过近"
+        if not go2_centers_separated(reverse, *centers[::-1]):
+            return "反向配准两机中心过近"
+        shift = max(closure(centers[0], forward, reverse), closure(centers[1], reverse, forward))
+        angle = abs(math.remainder(forward[3] + reverse[3], math.tau))
+        if shift > _RECIPROCAL_PROMOTION_TRANSLATION_M or angle > _RECIPROCAL_PROMOTION_YAW_RAD:
+            return f"双向回环偏差过大（{shift * 100:.2f} cm、{math.degrees(angle):.2f}°）"
+        if _repeating_recent_structure(*structures, forward, cell):
+            return "双机视野内均有相同间距的重复结构，缺少独立参照"
+        return ""
+
+    if reason := pair_problem(forward, reverse):
+        return reject(reason)
+    # Broad kernels can bias a dense, partially occluded corner. Only refine
+    # already accepted, fully populated views. Recheck every pair constraint.
+    if min(map(len, structures)) == _RECENT_CELL_LIMIT:
+        forward = _refine_dense_recent_pose(*structures, forward, centers[0], cell)
+        reverse = _refine_dense_recent_pose(*structures[::-1], reverse, centers[1], cell)
+        if forward is None or reverse is None:
+            return reject("密集结构精化结果不稳定")
+        if reason := pair_problem(forward, reverse):
+            return reject(reason)
     # On the same floor the two sensor heights provide a local vertical datum.
     pose = forward[0], forward[1], float(centers[1, 2] - centers[0, 2]), forward[3]
     return PlanarPosePreview((pose,), reason="recent_structure", reciprocal=True)
