@@ -61,7 +61,7 @@ class PairTravel:
         self.reason = reason
         raise ToolError(reason)
 
-    def observe(self, poses, stamps, now):
+    def observe(self, poses, stamps, now, *, stationary_feedback=True, continuous_support_id=None):
         if self.phase == "failed":
             raise ToolError(self.reason)
         if self.phase in ("completed", "cancelled"):
@@ -177,7 +177,11 @@ class PairTravel:
             # Require real observations through the braking horizon on BOTH
             # devices. Polling alone cannot exclude a delayed rebound.
             earliest = self.braked + self.min_brake_observation_s
-            if now >= earliest and all(self.stamps[r] >= earliest for r in self.ids):
+            if (stationary_feedback and now >= earliest
+                    and all(self.stamps[r] >= earliest for r in self.ids)):
+                if continuous_support_id in self.ids:
+                    self._fail("step_unconfirmed", "里程计进入容差，但四足持续有载，未确认挪步，未自动补走",
+                               continuous_support_id)
                 self.phase = "completed"
 
     @staticmethod

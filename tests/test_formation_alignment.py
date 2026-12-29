@@ -254,6 +254,15 @@ class FormationAlignmentTests(unittest.TestCase):
         self._assert_group_stopped(state)
         self.assertEqual(len(self._moves("follower")), count)
 
+    def test_outward_step_stops_on_fore_aft_drift_without_commanding_a_reverse(self):
+        state = self._closing_row(left=.65, target=.71)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(.022, -.338, 0.)))
+        self._assert_group_stopped(state)
+        self.assertIn("外移", state["hold_error"])
+        self.assertTrue(all(move["x"] == move["z"] == 0 and move["y"] >= 0
+                            for move in self._moves("follower")))
+
     def test_desktop_close_row_does_not_brake_on_a_single_three_degree_crossing(self):
         self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")
         def sample(deg):
@@ -287,6 +296,26 @@ class FormationAlignmentTests(unittest.TestCase):
         self.assertIn("yaw_drift_deg=1.30", " ".join(log.output))
         self.assertEqual(len(self._moves("follower")), count)
         self._assert_group_stopped(state)
+
+    @patch.object(RobotManager, "avoidance_state", lambda self, rid: AvoidanceState(True, True, "verified"))
+    def test_desktop_short_translation_does_not_count_turning_in_place_as_progress(self):
+        # Replay the right-side 70 cm target: the body starts 6 cm ahead,
+        # yaw improves from 4.7 to about one degree but translation stalls.
+        start = (.060, -1.697, math.radians(4.7))
+        state = self._hold(follower=start)
+        layout = {"reference": (0., 0., 0.), "follower": (0., -.70, 0.)}
+        self.manager.start_manual_formation(self.ids, layout=layout).result(1)
+        self.assertTrue(self._wait_until(lambda: bool(self._moves("follower")), follower=start))
+        first = time.monotonic()
+        while time.monotonic() - first < .90:
+            self._publish_pose("reference")
+            self._publish_pose("follower", .060, -1.697, math.radians(4.7))
+            time.sleep(.02)
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "stalled",
+                                         follower=(.059, -1.697, math.radians(1.1)), timeout=1.))
+        self.assertLess(time.monotonic() - first, 2.)
+        self.assertTrue(all(cmd["z"] == 0. for cmd in self._moves("follower")[-5:]))
+        self.assertEqual(self._moves("follower")[-1], {"x": 0., "y": 0., "z": 0.})
 
     def test_close_row_one_frozen_peer_cannot_confirm_settling(self):
         state = self._closing_row()
@@ -668,6 +697,48 @@ class FormationAlignmentTests(unittest.TestCase):
                                          follower=(0., -.53, 0.)))
         for rid in self.ids:
             self.assertEqual(self._moves(rid)[-1], {"x": 0., "y": 0., "z": 0.})
+
+    @patch.object(RobotManager, "avoidance_state", lambda self, rid: AvoidanceState(True, True, "verified"))
+    def test_manual_pair_does_not_jump_in_speed_across_the_compact_boundary(self):
+        baseline, error = .834, .182
+        self._hold(follower=(0., baseline - 1., 0.))
+        speeds = []
+        for distance in (.804, .796, .804):
+            lateral = (baseline**2 + distance**2 - error**2) / (2*baseline)
+            position = (-math.sqrt(distance**2-lateral**2), lateral-1., 0.)
+            self._publish_pose("reference")
+            self._publish_pose("follower", *position)
+            count = len(self._moves("follower"))
+            self.manager.update_manual_relative_position_input(self.ids, 0., .60, 0.).result(1)
+            self.assertTrue(self._wait_until(lambda: len(self._moves("follower")) > count,
+                                             follower=position))
+            speeds.append(max(math.hypot(m["x"], m["y"]) for m in
+                              (self._moves(rid)[-1] for rid in self.ids)))
+        self.assertLess(max(speeds), .02, speeds)
+        self.assertLess(max(speeds) - min(speeds), .005, speeds)
+        self.assertGreater(min(speeds), 0.)
+
+    @patch.object(RobotManager, "avoidance_state", lambda self, rid: AvoidanceState(True, True, "verified"))
+    def test_local_hold_reports_position_limit_separately_from_remote_requests(self):
+        state = self._hold(follower=(0., -.166, 0.))
+        self.manager.update_manual_relative_position_input(self.ids, 0., .6, 0.).result(1)
+        with self.assertLogs("unitree.backend", level="WARNING") as log:
+            self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                             follower=(-.20, -.235, 0.)))
+        self.assertIn("20 cm", state["hold_error"])
+        self.assertNotIn("MCP", state["hold_error"])
+        self.assertIn("position_exceeded=True yaw_exceeded=False", " ".join(log.output))
+
+    @patch.object(RobotManager, "avoidance_state", lambda self, rid: AvoidanceState(True, True, "verified"))
+    def test_local_hold_reports_heading_limit_separately_from_position(self):
+        state = self._hold(follower=(0., -.166, 0.))
+        self.manager.update_manual_relative_position_input(self.ids, 0., .6, 0.).result(1)
+        with self.assertLogs("unitree.backend", level="WARNING") as log:
+            self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                             follower=(0., -.21, math.radians(15.1))))
+        self.assertIn("15°", state["hold_error"])
+        self.assertNotIn("MCP", state["hold_error"])
+        self.assertIn("position_exceeded=False yaw_exceeded=True", " ".join(log.output))
 
     @patch.object(RobotManager, "avoidance_state", lambda self, rid: AvoidanceState(True, True, "verified"))
     def test_target_tolerance_cannot_end_adjustment_short_of_clearance(self):

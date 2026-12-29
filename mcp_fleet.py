@@ -33,6 +33,7 @@ from relative_position import estimate_ground_pose
 _FORMATIONS = {"adjust_formation", "straighten_pair"}
 _MOTIONS = _FORMATIONS | {"drive_hold", "drive_distance"}
 _MIN_BRAKE_OBSERVATION_S = .65
+_UNSETTLED = "停后未取得连续稳定的双机反馈，请先停止保持并在现场核对站位。"
 _FORMATION_FAILURES = {
     "timeout": "调整超时，未确认到位",
     "stalled": "调整停滞，未确认到位",
@@ -50,7 +51,9 @@ def _hold_failure(state):
         "近距横排预计净空不足，已停止整组移动。", "近距横排间距、朝向或所在侧不符，已停止整组移动。",
         "停车后队形仍有变化，请核对实际站位。", "停车指令未完整提交，请现场确认设备状态。",
         "停车后站位未稳定，未更新保持基准。",
-        "摆正时设备间距不足或发生平移，已停止整组移动。",
+        "外移时前后偏差或朝向超限，已停止整组移动。",
+        "摆正时设备间距不足，已停止整组移动。", "摆正时机身中心位移超过 5 cm，已停止整组移动。",
+        "保持时相对位置误差超过 20 cm，已停止整组移动。", "保持时相对朝向误差超过 15°，已停止整组移动。",
     ):
         if error == tr(message):
             return message
@@ -72,6 +75,8 @@ class _MotionObservation:
         self.stamps = dict(state["pose_times"])
         self.heading = self.origin[state["reference_id"]][2]
         self.steps = {rid: StepObservation() for rid in self.origin}
+        self.low_state = {rid: StepObservation() for rid in self.origin}
+        self._checked = None
         self.peaks = {}
         self.sticks = {}
         self.release = {}
@@ -89,7 +94,7 @@ class _MotionObservation:
 
     def record_pose(self, rid, raw, stamp):
         # Backend samples, independent of client polling and Qt timer latency.
-        if stamp <= self.started:
+        if stamp <= self.started or self._checked is not None:
             return
         try:
             pose = estimate_ground_pose(self.transforms[rid], (0., 0., 0.), raw)
@@ -98,7 +103,8 @@ class _MotionObservation:
             return
         previous = self.peaks.get(rid, sample)
         self.peaks[rid] = {k: max(previous[k], v, key=abs) for k, v in sample.items()}
-        if self.released_at is not None and stamp > self.released_at:
+        if ((self.released_at is not None and stamp > self.released_at)
+                or (not self.sticks and self.name in _FORMATIONS)):
             start, last, anchor = self.stable.get(rid, (stamp, stamp, pose))
             if (stamp - last > .20 or math.dist(anchor[:2], pose[:2]) > .003
                     or abs(math.remainder(pose[2] - anchor[2], math.tau)) > math.radians(.35)):
@@ -120,13 +126,44 @@ class _MotionObservation:
                 self.release[rid] = None
 
     def stationary_feedback(self, now):
-        return self.brake_submitted is True and all(
+        if self._checked is not None:
+            return True
+        if self.brake_submitted is not True and (self.name not in _FORMATIONS or self.sticks):
+            return False
+        return all(
             rid in self.stable and self.stable[rid][1] - self.stable[rid][0] >= .40
             and 0 <= now - self.stable[rid][1] <= .15 for rid in self.origin)
 
-    def report(self, status, message):
+    def finish_review(self, now):
+        """Freeze the evidence at the backend's decision, before the Qt poll."""
+        if not self.stationary_feedback(now):
+            return False
+        if self._checked is None:
+            self._checked = self.report("pending", "", now=now)
+        return True
+
+    def continuous_support(self, now):
+        """Flag a conflict with travel, never use foot loading to command a step."""
+        for rid in self.origin:
+            sources = (self.steps[rid].report(now), self.low_state[rid].report(now))
+            if any(s["force_evidence"] == "cycle_observed" for s in sources):
+                continue
+            # At least one stream must cover the entire motion, including
+            # onset and release. Missing or all-zero samples are inconclusive.
+            for sample in sources:
+                if (sample["force_evidence"] == "loaded_no_cycle"
+                        and sample["force_samples"] >= 6
+                        and sample["longest_loaded_span_s"] >= now - self.started - .15
+                        and min(sample["force_min_raw"]) >= sample["force_thresholds_raw"]["loaded_min"]):
+                    return rid
+        return None
+
+    def report(self, status, message, *, now=None):
+        if self._checked is not None:
+            return dict(self._checked, status=status, message=message)
         state = self.state
-        now = time.monotonic()
+        if now is None:
+            now = time.monotonic()
         changes = {}
         for rid in self.origin:
             # A missing/malformed sample during teardown must never block stop
@@ -136,7 +173,8 @@ class _MotionObservation:
                         forward_m=None, left_m=None, yaw_deg=None,
                         pose_topic=state["selected_topics"].get(rid),
                         peak=self.peaks.get(rid), at_release=self.release.get(rid),
-                        stick=self.sticks.get(rid), sport=self.steps[rid].report(now))
+                        stick=self.sticks.get(rid), sport=self.steps[rid].report(now),
+                        low_state=self.low_state[rid].report(now))
             try:
                 stamp = state["pose_times"][rid]
                 item.update(**self._delta(rid, self._pose(rid)),
@@ -352,11 +390,13 @@ async def _observe_release(manager, state):
            and not state.get("formation_spec") and not state.get("pose_gap")
            and manager.motion_context_current(state["motion_tickets"])):
         now = time.monotonic()
-        if now - watch.released_at > 1.6:
+        if now - watch.released_at > 2.:
             break
-        if now - watch.released_at >= _MIN_BRAKE_OBSERVATION_S and watch.stationary_feedback(now):
+        if now - watch.released_at >= _MIN_BRAKE_OBSERVATION_S and watch.finish_review(now):
             return True
         await asyncio.sleep(.025)
+    if holder.get("current") is watch and manager._manual_hold_state is state:
+        state["mcp_unsettled"] = True
     return False
 
 
@@ -411,7 +451,14 @@ async def _drive_distance(manager, state, travel, publish):
             poses = {r: estimate_ground_pose(transforms[r], (0., 0., 0.), state["latest_poses"][r])
                      for r in ids}
             now = time.monotonic()
-            travel.observe(poses, state["pose_times"], now)
+            watch = state.get("mcp_observer", {}).get("current")
+            supported = (watch.continuous_support(now) if watch is not None
+                         and travel.phase == "settling" else None)
+            travel.observe(poses, state["pose_times"], now,
+                           stationary_feedback=watch is None or watch.stationary_feedback(now),
+                           continuous_support_id=supported)
+            if travel.phase == "completed" and watch is not None:
+                watch.finish_review(now)
             if travel.phase == "driving":
                 if now-travel.started > .25 and not all(counts().values()):
                     raise ToolError("未向两机完整提交移动指令")
@@ -489,6 +536,10 @@ class FleetControl:
                 or any((panel._lx, panel._ly, panel._rx, panel._ry)))
 
     def ensure_idle(self):
+        if not self.busy() and self.panel._manual_hold_check.isChecked():
+            raise ToolError("本机正在保持相对位置。请先在主界面取消保持，原有点云校准会保留。")
+        if (self.panel._mapping_dialog is not None and self.panel._mapping_dialog.isVisible()):
+            raise ToolError("请先关闭本机点云窗口，再连接 MCP。")
         if (self.busy() or self._local_active() or self.panel._manual_hold_check.isChecked()
                 or any(self.manager.motion_status(rid).owner != "idle" for rid in self.manager.robots)):
             raise ToolError("已有控制任务或打开的对话框，请先在本机确认")
@@ -609,7 +660,10 @@ class FleetControl:
                 if state["formation_result"] != "aligned":
                     raise ToolError(_FORMATION_FAILURES.get(
                         state["formation_result"], "排布未完成，请检查设备和站位"))
-            self._record(name, "ok", result if name == "drive_distance" else "")
+            message = result if name == "drive_distance" else ""
+            if name in _FORMATIONS and not self._observation.sticks:
+                message = "已在目标容差内，两机反馈稳定，未发送非零运动指令"
+            self._record(name, "ok", message)
         except Exception as exc:
             message = str(exc) if isinstance(exc, ToolError) else "任务失败，请检查应用日志"
             if name == "calibrate_pair":
@@ -686,7 +740,7 @@ class FleetControl:
             activity = {"drive_hold": "driving", "drive_distance": "driving", "start_hold": "starting"}
             return activity.get(self.last_task["name"], "adjusting"), state, slot
         if (_clearance_error(slot) or self._local_active() or state.get("formation_spec") or state.get("paused")
-                or state.get("stop_failed") or state.get("hold_error")
+                or state.get("stop_failed") or state.get("hold_error") or state.get("mcp_unsettled")
                 or state.get("input") or state.get("moving") or not _avoiding(self.manager, ids)
                 or any(r.needs_recovery for r in state["robots"])
                 or any(pub.channel.readyState != "open" for pub in state["pubs"].values())
@@ -724,6 +778,8 @@ class FleetControl:
                 if reason := _clearance_error(slot):
                     status["hold_error"] = reason
             if state and state.get("mcp_control") and set(state["robot_ids"]) == set(self.pair):
+                if state.get("mcp_unsettled"):
+                    status["hold_error"] = _UNSETTLED
                 times = dict(state["pose_times"])
                 now = manager._loop.time()
                 status.update(pose_age_s={rid: round(now - times[rid], 3) for rid in self.pair},
@@ -835,6 +891,8 @@ class FleetControl:
         if not _avoiding(manager, ids):
             raise ToolError("请先确认两机避障已开启，并刷新避障状态")
         mode, state, current = self._hold(ids)
+        if state and state.get("mcp_unsettled"):
+            raise ToolError(_UNSETTLED)
         if reason := _clearance_error(current):
             raise ToolError(reason)
         if mode != "ready":

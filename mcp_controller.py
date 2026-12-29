@@ -113,8 +113,13 @@ class MCPController:
         if name == "dance_status":
             return self._dance_status()
         if name == "fleet_status":
-            return dict(self.fleet.dispatch(name, args), dance=self._dance_status(),
-                        allow_control=self.bridge.allow_control, gui_frozen=self.frozen)
+            result = dict(self.fleet.dispatch(name, args), dance=self._dance_status(),
+                          allow_control=self.bridge.allow_control, gui_frozen=self.frozen)
+            if self.bridge.allow_control:
+                for robot in result["robots"]:
+                    if sample := self.window._manager.last_manual_stick(robot["id"]):
+                        robot["last_manual_stick"] = sample
+            return result
         if name == "list_presets":
             return {"presets": [
                 {"name_in_app": cfg["name"], "robots": [

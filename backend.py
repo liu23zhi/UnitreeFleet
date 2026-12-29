@@ -47,9 +47,11 @@ from unitree_webrtc_connect.util import get_nested_field
 
 from i18n import tr as _t
 from go2_avoidance import AvoidanceSession, AvoidanceState
+from go2_joystick_observation import JoystickObservation
 from formation_layout import (
     CLOSE_SPEED_MPS, CLOSE_YAW_RATE, DEFAULT_SPACING_M, MIN_CENTER_CLEARANCE_M,
     FormationSlot, compact_approach, compact_commands, compact_path_ok, layout_clearance_ok, row_side,
+    outward_axis, outward_velocity, pace_manual_pair,
 )
 from lidar_frames import LidarSourceClock
 from log_archive import LOG_DIR
@@ -654,6 +656,8 @@ class RobotInfo:
         self.status     = STATUS_DISCONNECTED
         self.battery: Optional[int] = None
         self._battery_session = None
+        self._manual_stick = None
+        self._last_manual_stick = None
         self.error_msg  = ""
         self.conn: Optional[UnitreeWebRTCConnection] = None
         self._avoidance_session: AvoidanceSession | None = None
@@ -1022,6 +1026,8 @@ class RobotManager(QObject):
         with self._lock:
             robot._battery_session = None
             robot.battery = None
+            robot._manual_stick = None
+            robot._last_manual_stick = None
         self._drop_avoidance_session(robot)
 
     def _drop_avoidance_session(self, robot: RobotInfo):
@@ -1320,6 +1326,17 @@ class RobotManager(QObject):
     def motion_status(self, robot_id: str) -> MotionStatus:
         """Local controller state only; never proof that the physical robot has stopped."""
         return self._motion.status_for(robot_id, self._motion_conn(robot_id))
+
+    def last_manual_stick(self, robot_id):
+        """Last finished local gesture on this connection. Never a command profile."""
+        with self._lock:
+            robot = self._robots.get(robot_id)
+            if not robot or robot.status != STATUS_CONNECTED or not robot._last_manual_stick:
+                return None
+            connection, stamp, report = robot._last_manual_stick
+            if connection is not robot.conn:
+                return None
+            return dict(report, age_s=round(time.monotonic() - stamp, 3))
 
     def _motion_conn(self, rid):
         robot = self._robots.get(rid)
@@ -1942,13 +1959,23 @@ class RobotManager(QObject):
                 loop.call_soon_threadsafe(update_pose, pose, received)
             return on_pose
 
-        def on_sport_sample(rid, message):
+        def on_step_sample(rid, source, message):
             # Separate channel, never a fallback for the calibrated pose.
             # Capture the observer at receipt so queued frames cannot bleed
             # into the following action.
             watch = mcp_observer.get("current")
-            if watch is not None:
-                loop.call_soon_threadsafe(watch.steps[rid].observe, message, loop.time())
+            if watch is not None and isinstance(message, dict):
+                # Keep the existing battery subscriber intact. Do not queue
+                # full low-state messages (they also include all motors).
+                data = message.get("data")
+                if not isinstance(data, dict):
+                    return
+                keys = ("mode", "gait_type", "velocity", "foot_force", "stamp", "header")
+                sample = {k: data[k] for k in keys if k in data}
+                compact = dict(data=sample, topic=source, stamp=message.get("stamp"),
+                               header=message.get("header"))
+                bank = watch.low_state if source == RTC_TOPIC["LOW_STATE"] else watch.steps
+                loop.call_soon_threadsafe(bank[rid].observe, compact, loop.time())
 
         try:
             for hold_id_existing, robot_ids_existing in self._relative_position_hold_robots.items():
@@ -1976,15 +2003,15 @@ class RobotManager(QObject):
                     callbacks[robot.id][topic] = callback
                     self._add_shared_topic_callback(pub, topic, callback)
                 if mcp_control and calibration is not None:
-                    topic = RTC_TOPIC["LF_SPORT_MOD_STATE"]
-                    callback = partial(on_sport_sample, robot.id)
-                    try:
-                        self._add_shared_topic_callback(pub, topic, callback)
-                    except Exception:
-                        self._remove_shared_topic_callback(pub, topic, callback)
-                        logger.info("未取得 Go2 步态订阅，保留雷达位姿观测")
-                    else:
-                        callbacks[robot.id][topic] = callback
+                    for topic in (RTC_TOPIC["LF_SPORT_MOD_STATE"], RTC_TOPIC["LOW_STATE"]):
+                        callback = partial(on_step_sample, robot.id, topic)
+                        try:
+                            self._add_shared_topic_callback(pub, topic, callback)
+                        except Exception:
+                            self._remove_shared_topic_callback(pub, topic, callback)
+                            logger.info("未取得 Go2 步态订阅 %s，保留雷达位姿观测", topic)
+                        else:
+                            callbacks[robot.id][topic] = callback
 
             pose_tasks = {
                 robot_id: asyncio.create_task(queues[robot_id].get())
@@ -2580,10 +2607,29 @@ class RobotManager(QObject):
                 # An ordinary layout must not silently enter the compact
                 # corridor at its original speed or with avoidance disabled.
                 raise RuntimeError(_t("近距横排间距、朝向或所在侧不符，已停止整组移动。"))
-            if straighten and ((not compact_layout and closest_pair[2] < DEFAULT_SPACING_M)
-                               or any(math.dist(poses[r][:2], formation_start_poses[r][:2])
-                                      > _FORMATION_ALIGN_POSITION_TOLERANCE_M for r in ids)):
-                raise RuntimeError(_t("摆正时设备间距不足或发生平移，已停止整组移动。"))
+            if straighten:
+                if not compact_layout and closest_pair[2] < DEFAULT_SPACING_M:
+                    raise RuntimeError(_t("摆正时设备间距不足，已停止整组移动。"))
+                for rid in ids:
+                    start = formation_start_poses[rid]
+                    current = poses[rid]
+                    drift = math.dist(start[:2], current[:2])
+                    if drift <= _FORMATION_ALIGN_POSITION_TOLERANCE_M:
+                        continue
+                    # Compare the actual sensor trajectory to the compensated
+                    # centre. A turn about the front of the body can move the
+                    # centre even when the LiDAR hardly translates.
+                    sensor_cm = None
+                    if state["selected_topics"][rid] == RTC_TOPIC["ROBOTODOM"]:
+                        dx = current[0] - start[0] + _GO2_LIDAR_FORWARD_OFFSET_M * (
+                            math.cos(current[2]) - math.cos(start[2]))
+                        dy = current[1] - start[1] + _GO2_LIDAR_FORWARD_OFFSET_M * (
+                            math.sin(current[2]) - math.sin(start[2]))
+                        sensor_cm = round(100 * math.hypot(dx, dy), 2)
+                    logger.warning("摆正平移保护 robot=%s centre_cm=%.2f sensor_cm=%s yaw_delta_deg=%.2f",
+                                   rid, drift * 100, sensor_cm,
+                                   math.degrees(math.remainder(current[2] - start[2], math.tau)))
+                    raise RuntimeError(_t("摆正时机身中心位移超过 5 cm，已停止整组移动。"))
             if remote and ((not compact_layout and closest_pair[2] < _FORMATION_EMERGENCY_CLEARANCE_M)
                            or any(math.dist(poses[r][:2], formation_start_poses[r][:2])
                                   > (_FORMATION_ALIGN_POSITION_TOLERANCE_M if r == leader
@@ -2599,6 +2645,12 @@ class RobotManager(QObject):
                 raise RuntimeError(_t("队形位姿过期或不同步，已停止整组移动。"))
             previous.update(stamps)
             return stamps
+
+        def review_complete():
+            # The remote monitor sees every accepted frame, including short
+            # excursions between the controller's 20 Hz samples.
+            watch = state.get("mcp_observer", {}).get("current")
+            return watch is None or watch.finish_review(time.monotonic())
 
         async def observe_failed_stop(spec):
             # A stalled Go2 can rebound for ~0.6 s as its controller releases.
@@ -2630,7 +2682,8 @@ class RobotManager(QObject):
                     anchor, first = poses, dict(stamps)
                     continue
                 if (min(stamps.values()) - stopped >= .65
-                        and all(stamps[r] - first[r] >= settle_span for r in ids)):
+                        and all(stamps[r] - first[r] >= settle_span for r in ids)
+                        and review_complete()):
                     return poses
 
         def formation_state_summary(poses, targets, commands=None, routes=None):
@@ -2662,6 +2715,7 @@ class RobotManager(QObject):
                     leader, state["selected_topics"], offsets)
         recover_until = 0.0
         slowing = False
+        manual_pair_weight = None
         loop = asyncio.get_running_loop()
         auto_task = None
         idle_since = None
@@ -2906,9 +2960,17 @@ class RobotManager(QObject):
                     review_stop = remote or compact_layout
                     settle_span = .40 if review_stop else _FORMATION_SETTLE_S
                     short_turn = close_turn and maximum_distance <= brake_distance
+                    short_shift = (compact_layout and not straighten
+                                   and brake_distance < maximum_distance <= _MCP_MAX_ADJUSTMENT_M
+                                   and maximum_yaw <= _MCP_MAX_ADJUSTMENT_YAW)
+                    lateral_axis = None
+                    if remote and compact_layout and not straighten:
+                        wing = next(iter(initial_targets))
+                        if math.dist(initial_targets[wing][:2], reference_now[:2]) < DEFAULT_SPACING_M:
+                            lateral_axis = outward_axis(reference_now, poses_now[wing], initial_targets[wing])
                     stall_limit = _FORMATION_ALIGN_STALL_S
                     progress_step = .01
-                    if remote or short_turn:
+                    if remote or short_turn or short_shift:
                         stall_limit = min(stall_limit, _MCP_ALIGN_STALL_S)
                         progress_step = .004
                     # Actual Go2 velocity can be far below the command value
@@ -3054,6 +3116,23 @@ class RobotManager(QObject):
                 in_tolerance = (maximum_distance <= (brake_distance if settling is None else settled_distance)
                                 and not opening_row and (compact_layout or closest_pair[2] >= DEFAULT_SPACING_M)
                                 and maximum_yaw <= (brake_yaw if settling is None else settled_yaw))
+                if lateral_axis is not None:
+                    dx = targets[wing][0] - poses[wing][0]
+                    dy = targets[wing][1] - poses[wing][1]
+                    remaining = dx*lateral_axis[0] + dy*lateral_axis[1]
+                    cross_track = abs(dx*lateral_axis[1] - dy*lateral_axis[0])
+                    # A leaning body can appear to be ahead by a centimetre.
+                    # Never turn a sideways-only request into fore/aft or yaw
+                    # corrections. Preserve the full final pose check.
+                    if (cross_track > settled_distance or maximum_yaw > settled_yaw
+                            or (remaining <= 0 and maximum_distance > settled_distance)):
+                        raise RuntimeError(_t("外移时前后偏差或朝向超限，已停止整组移动。"))
+                    if settling is None and remaining <= brake_distance:
+                        # There is no fore/aft or yaw authority on this axis.
+                        # Never keep driving for an error it cannot correct.
+                        if maximum_distance > settled_distance:
+                            raise RuntimeError(_t("外移时前后偏差或朝向超限，已停止整组移动。"))
+                        in_tolerance = True
                 if settling is not None:
                     drift = max(math.dist(poses[r][:2], settling["poses"][r][:2]) for r in ids)
                     yaw_drift = max(abs(math.remainder(poses[r][2] - settling["poses"][r][2], math.tau))
@@ -3091,7 +3170,7 @@ class RobotManager(QObject):
                     first = settling.setdefault("first", dict(stamps))
                     if any(stamps[r] - first[r] < settle_span for r in ids):
                         continue
-                    if self._formation_cancelled(formation):
+                    if self._formation_cancelled(formation) or not review_complete():
                         continue
                     offsets = {
                         leader: (poses[leader][0], poses[leader][1], 0.0, poses[leader][2])
@@ -3130,9 +3209,18 @@ class RobotManager(QObject):
                     self.relative_position_status.emit(
                         state["hold_id"], _t("自动摆正完成，已建立新的队形。"))
                     continue
-                metric = maximum_distance + 0.3 * maximum_yaw
-                # MCP's entire adjustment budget is 5 s. A shorter watchdog
-                # catches dead zones, including after a partial side step.
+                # A near-row body can twist without taking a step. Do not let
+                # yaw alone renew the watchdog while translation is required.
+                metric = maximum_distance + .3 * maximum_yaw
+                if lateral_axis is not None:
+                    metric = remaining
+                elif short_shift:
+                    if maximum_distance > brake_distance:
+                        metric = maximum_distance
+                    else:
+                        # Only one transition to the remaining heading task.
+                        short_shift = False
+                        formation_best = None
                 improved = formation_best is None or metric < formation_best - progress_step
                 if improved:
                     formation_best = metric
@@ -3192,10 +3280,12 @@ class RobotManager(QObject):
                     logger.info(
                         "主界面队形退出，恢复普通相对位置修正 reference=%s result=%s",
                         leader, "stalled" if stalled else "timeout")
+                    if straighten:
+                        outcome = _t("摆正停滞，未确认到位。") if stalled else _t("摆正超时，未确认到位。")
+                    else:
+                        outcome = _t("排布停滞，未确认到位。") if stalled else _t("排布超时，未确认到位。")
                     self.relative_position_status.emit(
-                        state["hold_id"],
-                        _t("自动摆正未完成：已持续发送运动指令但设备未产生有效位移，请检查路径障碍或设备避障；已按当前站位重建保持基准。" if stalled
-                           else "自动摆正超时；已按当前站位重建保持基准。"))
+                        state["hold_id"], outcome + _t("请核对站位和路径，勿直接补走。"))
                     continue
                 commands = {}
                 for rid, target in routes.items():
@@ -3210,7 +3300,12 @@ class RobotManager(QObject):
                         direct_target = False
                     # While closing a row, reduce residual yaw early and
                     # taper the approach before reaching the clearance guard.
-                    approach = compact_layout and not straighten
+                    # Within a roomy desktop row, a 1° correction threshold
+                    # pulsed the turn stick even at 1.0–1.2° of harmless wobble.
+                    # Near the clearance limit still square up early.
+                    approach = (compact_layout and not straighten and
+                                not row_side(reference_pose, targets[rid],
+                                             reserve_m=_FORMATION_ALIGN_POSITION_TOLERANCE_M))
                     commands[rid] = formation_velocity(
                         poses[rid], target,
                         position_tolerance=brake_distance if direct_target else _FORMATION_WAYPOINT_TOLERANCE_M,
@@ -3235,9 +3330,12 @@ class RobotManager(QObject):
                         commands[rid] = (0.0, 0.0, commands[rid][2])
                     if (remote or short_turn) and compact_layout and direct_target and not opening_row:
                         first = initial_commands.setdefault(rid, commands[rid])
-                        commands[rid] = compact_approach(
-                            commands[rid], first, reference_pose, poses[rid], targets[rid],
-                            straighten=straighten or (short_turn and commands[rid][:2] == (0., 0.)))
+                        if lateral_axis is not None:
+                            commands[rid] = outward_velocity(lateral_axis, poses[rid], remaining, first)
+                        else:
+                            commands[rid] = compact_approach(
+                                commands[rid], first, reference_pose, poses[rid], targets[rid],
+                                straighten=straighten or (short_turn and commands[rid][:2] == (0., 0.)))
                 if current_monotonic - last_formation_log_at >= _FORMATION_LOG_INTERVAL_S:
                     last_formation_log_at = current_monotonic
                     logger.info(
@@ -3304,6 +3402,7 @@ class RobotManager(QObject):
                         "主界面队形退出后按当前站位重建保持基准 reference=%s offsets=%s",
                         leader, offsets)
             if control is None or current_monotonic - control[0] > 0.35:
+                manual_pair_weight = None
                 self._stop_manual_hold_group(state)
                 poses = {rid: state["latest_poses"][rid] for rid in ids}
                 if (idle_since is None
@@ -3374,10 +3473,19 @@ class RobotManager(QObject):
                        for rid in ids if rid != leader}
             position_error = max(math.dist(poses[rid][:2], target[:2])
                                  for rid, target in targets.items())
-            if (remote or compact_drive) and (position_error > _MCP_MAX_ADJUSTMENT_M or any(
-                    abs(math.remainder(target[2] - poses[rid][2], math.tau)) > math.radians(15.)
-                    for rid, target in targets.items())):
-                raise RuntimeError(_t("实时站位已变化，目标超出 MCP 调整范围。"))
+            heading_error = max(abs(math.remainder(target[2] - poses[rid][2], math.tau))
+                                for rid, target in targets.items())
+            if (remote or compact_drive) and (position_error > _MCP_MAX_ADJUSTMENT_M
+                                               or heading_error > math.radians(15.)):
+                logger.warning(
+                    "队形保持误差保护 source=%s compact=%s position_error_cm=%.2f yaw_error_deg=%.2f "
+                    "position_exceeded=%s yaw_exceeded=%s",
+                    "mcp" if remote else "manual", compact_drive, position_error*100,
+                    math.degrees(heading_error), position_error > _MCP_MAX_ADJUSTMENT_M,
+                    heading_error > math.radians(15.))
+                if position_error > _MCP_MAX_ADJUSTMENT_M:
+                    raise RuntimeError(_t("保持时相对位置误差超过 20 cm，已停止整组移动。"))
+                raise RuntimeError(_t("保持时相对朝向误差超过 15°，已停止整组移动。"))
             pace = min(1.0, max(0.0, (_FORMATION_PAUSE_ERROR_M - position_error)
                                / (_FORMATION_PAUSE_ERROR_M - _FORMATION_SLOWDOWN_ERROR_M)))
             if (pace < 1.0) != slowing:
@@ -3405,6 +3513,11 @@ class RobotManager(QObject):
                 commands = compact_commands(poses, commands)
                 if commands is None or not all(compact_path_ok(poses[leader], poses[rid], target)
                                                for rid, target in targets.items()):
+                    raise RuntimeError(_t("近距横排预计净空不足，已停止整组移动。"))
+            if not remote and len(ids) == 2:
+                commands, manual_pair_weight = pace_manual_pair(
+                    commands, min(baseline, distance), position_error, heading_error, manual_pair_weight)
+                if compact_drive and compact_commands(poses, commands) is None:
                     raise RuntimeError(_t("近距横排预计净空不足，已停止整组移动。"))
             self._check_hold_motion(state, compact=compact_drive)
             state["moving"] = True
@@ -4278,8 +4391,20 @@ class RobotManager(QObject):
             # repopulate the new session's battery, even on the same object.
             session = robot._battery_session = object()
             robot.battery = None
+            robot._manual_stick = None
+            robot._last_manual_stick = None
 
         def on_battery(message):
+            # Reuse the existing Go2 low-state stream even on frames where
+            # the battery percentage has not changed. No extra device writes.
+            if robot.is_go2 and robot._manual_stick is not None:
+                motion = self.motion_status(robot_id)
+                with self._lock:
+                    entry = robot._manual_stick
+                    if (entry is not None and motion.owner == "manual" and entry[0] == motion.generation
+                            and robot._battery_session is session and robot.conn is conn
+                            and robot.status == STATUS_CONNECTED and self._robots.get(robot_id) is robot):
+                        entry[1].observe(message, time.monotonic())
             soc = get_nested_field(message, "data", *path)
             if isinstance(soc, str):
                 soc = soc.strip()
@@ -4908,6 +5033,37 @@ class RobotManager(QObject):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    def _observe_manual_stick(self, robot, ticket, payload):
+        """Summarise a local gesture only. Never adapt or repeat its input."""
+        now = time.monotonic()
+        report = None
+        with self._lock:
+            if (self._robots.get(robot.id) is not robot or robot.conn is not ticket.connection
+                    or robot.status != STATUS_CONNECTED):
+                return
+            entry = robot._manual_stick
+            observer = entry[1] if entry is not None and entry[0] == ticket.generation else None
+            if observer is not None and observer.expired(now):
+                report = observer.report(now)
+                observer = None
+            if observer is None:
+                observer = JoystickObservation()
+            if observer.record_stick(payload, now):
+                robot._manual_stick = (ticket.generation, observer)
+            else:
+                robot._manual_stick = None
+                if observer.expired(now):
+                    report = observer.report(now)
+            if report and report["packets"]:
+                robot._last_manual_stick = (robot.conn, now, report)
+        if report and report["packets"]:
+            force = report["low_state"]
+            logger.info(
+                "Go2 手动摇杆观测 robot=%s packets=%d duration_s=%.3f "
+                "first=%s peak=%s last=%s first_cycle=%s force_evidence=%s loaded_frames=%d",
+                robot.id, report["packets"], report["duration_s"], report["first"], report["peak"],
+                report["last"], report["first_cycle"], force["force_evidence"], force["loaded_force_samples"])
+
     async def _send_joystick_async(self, robot_ids: List[str],
                                    lx: float, ly: float, rx: float, ry: float, *, tickets=None, stopping=False):
         if tickets is None:
@@ -4970,13 +5126,22 @@ class RobotManager(QObject):
             if robot.is_go2 and robot.needs_recovery and any((lx, ly, rx, ry)):
                 continue
             try:
-                if not self._motion.dispatch(self._dispatch_set(tickets[robot_id]), self._motion_conn, lambda:
-                        robot.conn.datachannel.pub_sub.publish_without_callback(RTC_TOPIC["WIRELESS_CONTROLLER"], payload),
-                        stopping=stopping):
+                pub = robot.conn.datachannel.pub_sub
+                def publish():
+                    nonlocal receipt
+                    receipt = pub.publish_without_callback(RTC_TOPIC["WIRELESS_CONTROLLER"], payload)
+
+                receipt = None
+                if not self._motion.dispatch(self._dispatch_set(tickets[robot_id]), self._motion_conn,
+                                             publish, stopping=stopping):
                     continue
                 if self.motion_status(robot_id).owner in ("idle", "manual"):
                     self._motion.note(tickets[robot_id], robot.conn, "manual" if is_moving else "idle",
                                       "" if is_moving else _t("摇杆已归零"))
+                    if (robot.is_go2 and not stopping and receipt is not False
+                            and tickets[robot_id].input_sequence is not None
+                            and getattr(getattr(pub, "channel", None), "readyState", None) == "open"):
+                        self._observe_manual_stick(robot, tickets[robot_id], payload)
             except Exception as e:
                 logger.debug("摇杆发送失败 [%s]: %s", robot.name, e)
 

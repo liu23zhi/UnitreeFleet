@@ -66,6 +66,46 @@ class RobotBatteryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(robot.battery, 27)
         self.assertEqual(self.updates, [(robot.id, 27)])
 
+    async def test_manual_gesture_uses_unchanged_battery_frames_without_extra_writes(self):
+        robot = await self.connect(ROBOT_TYPE_GO2)
+        pub = robot.conn.datachannel.pub_sub
+        pub.channel = SimpleNamespace(readyState="open")
+        pub.publish_without_callback = Mock(return_value=None)
+        receive = pub.subscriptions["rt/lf/lowstate"]
+
+        async def send(axis):
+            ticket = self.manager._motion.capture(robot.id, robot.conn, joystick=True)
+            await self.manager._send_joystick_async(
+                [robot.id], axis, 0., 0., 0., tickets={robot.id: ticket})
+
+        with self.assertLogs("unitree.backend", level="INFO") as log:
+            for raw in (45, 0, 38):
+                await send(-.23)
+                receive({"data": {"bms_state": {"soc": 62}, "foot_force": [raw, 39, 42, 38]}})
+            await send(0.)
+        summary = " ".join(log.output)
+        self.assertIn("packets=3", summary)
+        self.assertIn("first_cycle=", summary)
+        self.assertIn("force_evidence=cycle_observed", summary)
+        self.assertIsNone(robot._manual_stick)
+        observed = self.manager.last_manual_stick(robot.id)
+        self.assertEqual(observed["packets"], 3)
+        self.assertEqual(observed["first_cycle"]["stick"]["lx"], -.23)
+        self.assertGreaterEqual(observed["age_s"], 0.)
+        self.assertEqual(pub.publish_without_callback.call_count, 4)
+        self.assertEqual(self.updates, [(robot.id, 62)])
+        pub.publish_without_callback.return_value = False
+        await send(-.18)
+        self.assertIsNone(robot._manual_stick)
+        pub.publish_without_callback.return_value = None
+        await send(-.20)
+        self.assertIsNotNone(robot._manual_stick)
+        self.manager._drop_connection_monitors(robot)
+        receive({"data": {"bms_state": {"soc": 55}, "foot_force": [45]*4}})
+        self.assertIsNone(robot._manual_stick)
+        self.assertIsNone(self.manager.last_manual_stick(robot.id))
+        self.assertIsNone(robot.battery)
+
     async def test_same_connection_reconnect_requires_new_telemetry(self):
         robot = await self.connect(ROBOT_TYPE_GO2)
         pub = robot.conn.datachannel.pub_sub

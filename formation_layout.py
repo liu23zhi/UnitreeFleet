@@ -75,6 +75,28 @@ def compact_path_ok(reference, current, target):
     return bool(side and side == row_side(reference, target))
 
 
+def outward_axis(reference, current, target):
+    """World unit vector for a pure widening of an existing close row."""
+    side = row_side(reference, current, reserve_m=_ROW_RESERVE_M)
+    if not side or row_side(reference, target) != side:
+        return None
+    dx, dy = target[0] - current[0], target[1] - current[1]
+    c, s = math.cos(reference[2]), math.sin(reference[2])
+    # Only ignore differences inside the measured quiet-pose envelope.
+    if (side * (c * dy - s * dx) <= 0 or abs(c * dx + s * dy) > .003
+            or abs(math.remainder(target[2] - current[2], math.tau)) > math.radians(.35)):
+        return None
+    return -side * s, side * c
+
+
+def outward_velocity(axis, current, remaining, initial):
+    """Keep the departure axis despite a small body twist, never reverse."""
+    speed = min(CLOSE_SPEED_MPS, math.hypot(*initial[:2]), max(0., remaining) / .30)
+    c, s = math.cos(current[2]), math.sin(current[2])
+    x, y = axis
+    return speed * (c*x + s*y), speed * (-s*x + c*y), 0.
+
+
 def compact_approach(command, initial, reference, current, target, *, straighten):
     """Sustain a small initial request only for in-place yaw or outward travel.
 
@@ -103,6 +125,30 @@ def compact_approach(command, initial, reference, current, target, *, straighten
     available = math.sqrt(max(0., initial[0] ** 2 + initial[1] ** 2 - vx ** 2))
     lateral = min(abs(initial[1]), available, abs(left) / .30)
     return vx, math.copysign(lateral, vy), turn
+
+
+def pace_manual_pair(commands, spacing, position_error, heading_error, previous=None):
+    """Blend local pair speed through the 80–90 cm band without a step at 80 cm.
+
+    Scale the finished group, including feedback corrections. Scaling just the
+    operator's input can leave the follower moving at full correction speed.
+    The backend still applies the original hard stops and clearance tests.
+    """
+    u = min(1., max(0., (spacing - DEFAULT_SPACING_M) / .10))
+    wide = u * u * (3. - 2. * u)
+    if previous is not None:
+        # Decrease immediately, recover gradually after separation increases.
+        wide = min(wide, previous + .03)
+    if wide >= 1.:
+        return commands, wide
+    # The general 18–45 cm following ramp would still request 93% at the
+    # close-pair 20 cm stop. Start reducing at the correction deadbands.
+    room = max(0., min(1., (.20-position_error) / .12,
+                       (math.radians(15.)-heading_error) / math.radians(11.)))
+    peak = max(1., *(max(math.hypot(x, y) / CLOSE_SPEED_MPS, abs(w) / CLOSE_YAW_RATE)
+                     for x, y, w in commands.values()))
+    factor = wide + (1. - wide) * room / peak
+    return {rid: tuple(v * factor for v in cmd) for rid, cmd in commands.items()}, wide
 
 
 def compact_commands(poses, commands):

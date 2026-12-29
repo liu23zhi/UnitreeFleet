@@ -159,6 +159,8 @@ class MCPActivity:
             outcome = {"ok": "完成", "cancelled": "已取消", "ended": "已结束"}[status]
             if name == "drive_hold" and status == "ok":
                 outcome = reason or "输入已结束"
+            if name in ("adjust_formation", "straighten_pair") and status == "ok":
+                outcome = reason or "位姿复核通过"
             if name == "drive_distance" and status == "ok":
                 outcome = f"里程计复核通过 · {reason}"
             if name == "start_hold" and status == "ok":
@@ -182,9 +184,14 @@ class MCPActivity:
             return (f"{values['forward_m']*100:+.2f}/{values['left_m']*100:+.2f} cm"
                     f"/{values['yaw_deg']:+.2f}°")
 
+        def evidence(sample):
+            if sample.get("force_evidence") == "cycle_observed":
+                return f"循环 {sum(sample['unload_reload_cycles'])} 次"
+            return {"unsupported": "无有效承重", "insufficient_coverage": "覆盖不足",
+                    "loaded_no_cycle": "有载未见循环"}.get(sample.get("force_evidence"), "无数据")
+
         for rid, data in report["robots"].items():
-            cycles = data["sport"]["unload_reload_cycles"]
-            load = "无足力数据" if cycles is None else f"足力循环 {sum(cycles)} 次"
+            load = f"足力（运动状态 / 底层）{evidence(data['sport'])} / {evidence(data['low_state'])}"
             stable = "反馈稳定" if report["stationary_feedback"] else "停后稳定性未确认"
             self.write(f"#{report['motion_id']} · {self._device(rid)} · 提交 {data['packets']} 包"
                        f" · 前/左/偏航各轴峰值 {axes(data['peak'])}"

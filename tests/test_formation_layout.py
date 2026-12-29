@@ -11,11 +11,38 @@ from formation_layout import (
     compact_path_ok,
     layout_clearance_ok,
     normalize_slots,
+    outward_axis,
+    outward_velocity,
     preset_slots,
 )
 
 
 class FormationLayoutTests(unittest.TestCase):
+    def test_outward_only_motion_stays_lateral_at_oblique_headings(self):
+        for heading in (0., math.radians(46.), math.pi - .005):
+            for side in (-1., 1.):
+                with self.subTest(heading=heading, side=side):
+                    c, s = math.cos(heading), math.sin(heading)
+                    ref = (2., -1., heading)
+
+                    def pose(distance, yaw=.85, forward=.038):
+                        return (ref[0] + c*forward - side*s*distance,
+                                ref[1] + s*forward + side*c*distance,
+                                math.remainder(heading + math.radians(yaw), math.tau))
+
+                    axis = outward_axis(ref, pose(.651), pose(.711))
+                    self.assertIsNotNone(axis)
+                    current = pose(.666, yaw=-.45, forward=.051)
+                    vx, vy, omega = outward_velocity(axis, current, .045, (0., side*.048, 0.))
+                    rel = current[2] - heading
+                    self.assertAlmostEqual(vx*math.cos(rel) - vy*math.sin(rel), 0.)
+                    self.assertAlmostEqual(vx*math.sin(rel) + vy*math.cos(rel), side*.048)
+                    self.assertEqual(omega, 0.)
+                    self.assertEqual(outward_velocity(axis, current, -.001, (0., side*.048, 0.)),
+                                     (0., 0., 0.))
+                    for goal in (pose(.59), pose(.711, yaw=4.), pose(.711, forward=.09), pose(-.72)):
+                        self.assertIsNone(outward_axis(ref, pose(.651), goal))
+
     def test_small_adjustments_preserve_initial_demand_only_on_safe_axes(self):
         leader = (0., 0., 0.)
         for sign in (-1., 1.):

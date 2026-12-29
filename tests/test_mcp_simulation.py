@@ -320,6 +320,57 @@ class SimulationTests(unittest.TestCase):
             self.assertTrue(all(p["ly"] <= 0 for p in robot.sticks()))
         self.assertEqual(self.call("fleet_status")["last_motion"], motion)
 
+    def test_outward_request_does_not_chase_body_lean_or_mix_foot_sources(self):
+        # The instrumented 6 cm sidestep saw 13 mm forward lean, 15 mm
+        # lateral deflection and 1.3 degrees of twist without a visible step.
+        robot = self.pair.follower
+        robot.heading = start_yaw = math.radians(.85)
+        low = RTC_TOPIC["LOW_STATE"]
+        sport = RTC_TOPIC["LF_SPORT_MOD_STATE"]
+        battery_frames = []
+        battery = battery_frames.append
+        robot.subscribe(low, battery)
+        self.start()
+        commands = []
+        send = robot.publish_without_callback
+
+        def record(topic, payload=None, msg_type=None):
+            if topic == RTC_TOPIC["WIRELESS_CONTROLLER"] and any(payload.values()):
+                c, s = math.cos(robot.heading), math.sin(robot.heading)
+                commands.append((c*payload["ly"] + s*payload["lx"],
+                                 s*payload["ly"] - c*payload["lx"], payload["rx"]))
+            return send(topic, payload, msg_type)
+
+        def lean(now, dt):
+            robot.subscriptions[sport]({"data": {"mode": 0, "gait_type": 0, "foot_force": [0]*4}})
+            robot.subscriptions[low]({"data": {"bms_state": {"soc": 85}, "foot_force": [45]*4}})
+            if robot._pressed is not None:
+                progress = min(1., max(0., (now - robot._pressed - .55)/.65))
+                released = min(1., (now - robot._released)/.62) if robot._released else 0.
+                robot.x = robot.origin[0] + .013 * progress - .010 * released
+                robot.y = robot.origin[1] + .015 * progress - .0035 * released
+                robot.heading = start_yaw - math.radians(1.3*progress - .15*released)
+
+        with (patch.object(robot, "_advance", lean),
+              patch.object(robot, "publish_without_callback", side_effect=record)):
+            self.call("adjust_formation", **self.args, forward_m=-.038, left_m=.653, yaw_deg=.85)
+            state = self.wait_task("adjust_formation", "failed", timeout=6.)
+        self.assert_stopped()
+        motion = state["last_motion"]
+        sample = motion["robots"][robot.id]
+        self.assertIn("停滞", motion["message"])
+        self.assertTrue(motion["stationary_feedback"])
+        self.assertAlmostEqual(sample["peak"]["forward_m"], .013, delta=.001)
+        self.assertAlmostEqual(sample["left_m"], .0115, delta=.001)
+        self.assertEqual(sample["sport"]["force_evidence"], "unsupported")
+        self.assertEqual(sample["low_state"]["force_evidence"], "loaded_no_cycle")
+        self.assertGreater(len(battery_frames), 5)
+        self.assertIs(robot.subscriptions[low], battery)
+        self.assertGreater(len(commands), 10)
+        self.assertTrue(all(0. < y <= .08001 for _, y, _ in commands))
+        self.assertLess(max(abs(x) for x, _, _ in commands), .001)
+        self.assertTrue(all(abs(turn) < 1e-9 for _, _, turn in commands))
+
     def test_loss_of_avoidance_while_driving_retires_command(self):
         self.start()
         self.call("drive_distance", **self.args, forward_m=.10)
@@ -342,6 +393,31 @@ class SimulationTests(unittest.TestCase):
         for robot in self.pair.robots:
             self.assertAlmostEqual(robot.x - robot.origin[0], .10, delta=.015)
             self.assertGreater(state["travel"]["drive_packets"][robot.id], 20)
+        self.assert_stopped()
+
+    def test_distance_cannot_claim_a_step_when_four_feet_stay_loaded(self):
+        # The pose stream alone reaches its target. Only the follower has
+        # full low-state coverage. Sport-mode zero placeholders are distinct.
+        robot = self.pair.follower
+        self.start()
+        advance = robot._advance
+
+        def steady_load(now, dt):
+            advance(now, dt)
+            for name, force in (("LOW_STATE", [40, 42, 38, 44]), ("LF_SPORT_MOD_STATE", [0]*4)):
+                if callback := robot.subscriptions.get(RTC_TOPIC[name]):
+                    callback({"data": {"stamp": now, "foot_force": force}})
+
+        with patch.object(robot, "_advance", side_effect=steady_load):
+            self.call("drive_distance", **self.args, forward_m=-.05)
+            state = self.wait_task("drive_distance", "failed")
+        travel = state["travel"]
+        self.assertEqual(travel["failure_code"], "step_unconfirmed")
+        self.assertEqual(travel["failure_robot_id"], robot.id)
+        self.assertEqual(travel["phase"], "failed")
+        self.assertTrue(state["last_motion"]["stationary_feedback"])
+        self.assertAlmostEqual(travel["robots"][robot.id]["forward_m"], -.05, delta=.015)
+        self.assertTrue(all(p["ly"] <= 0 for p in robot.sticks()))
         self.assert_stopped()
 
     def test_distance_paces_the_leading_robot_without_accelerating_the_lagging_peer(self):

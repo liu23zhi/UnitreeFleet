@@ -74,6 +74,26 @@ class AppTests(unittest.TestCase):
         self.mcp.bridge.start(allow_control=True)
         self.mcp.initialize()
 
+    def test_manual_stick_summary_requires_control_and_current_connection(self):
+        robot = self.manager.get_robot("a")
+        pub = robot.conn.datachannel.pub_sub
+        for lx in (-.18, -.23, 0.):
+            ticket = self.manager._motion.capture("a", robot.conn, joystick=True)
+            self.manager._submit(self.manager._send_joystick_async(
+                ["a"], lx, 0., 0., 0., tickets={"a": ticket})).result(timeout=1)
+        count = len(pub.published)
+        self.mcp.bridge.start(allow_control=False)
+        self.mcp.initialize()
+        self.assertNotIn("last_manual_stick", self.call("fleet_status", {})["robots"][0])
+        self.mcp.shutdown()
+        self.start_client()
+        status = self.call("fleet_status", {})
+        self.assertEqual(status["robots"][0]["last_manual_stick"]["peak"]["lx"], -.23)
+        self.assertNotIn("last_manual_stick", status["robots"][1])
+        self.assertEqual(len(pub.published), count)
+        robot.conn = _FakeRobot("a")
+        self.assertNotIn("last_manual_stick", self.call("fleet_status", {})["robots"][0])
+
     def test_status_timeout_is_replaced_and_stops_when_window_closes(self):
         self.start_client()
         self.manager.robot_status_changed.emit("a", STATUS_CONNECTED, "")
@@ -262,6 +282,20 @@ class AppTests(unittest.TestCase):
         self.assertTrue(self.window._workspace.isEnabled())
         self.assertIs(self.manager._playback_lease, lease)
         self.manager.end_choreography_control(lease)
+        self.mcp.initialize()
+        self.assertTrue(self.mcp.frozen)
+
+    def test_handshake_distinguishes_local_hold_from_open_mapping_window(self):
+        self.mcp.bridge.start(allow_control=True)
+        panel = self.window._control_panel
+        with patch.object(panel._manual_hold_check, "isChecked", return_value=True):
+            with self.assertRaisesRegex(ToolError, "取消保持"):
+                self.mcp.initialize()
+        self.assertFalse(self.mcp.frozen)
+        with patch.object(panel, "_mapping_dialog", Mock(isVisible=Mock(return_value=True))):
+            with self.assertRaisesRegex(ToolError, "点云窗口"):
+                self.mcp.initialize()
+        self.assertFalse(self.mcp.frozen)
         self.mcp.initialize()
         self.assertTrue(self.mcp.frozen)
 

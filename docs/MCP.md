@@ -15,10 +15,12 @@ python -m unittest discover -s tests -p "test_mcp_simulation.py" -v
 改动较大时，再运行下面的离线回归，覆盖传输、工具、短距离控制、增量点云、队形控制和编辑界面。需要另装 pytest。
 
 ```bash
-python -m pytest -q tests/test_fleet_mcp.py tests/test_mcp_simulation.py tests/test_mcp_app.py tests/test_mcp_fleet.py tests/test_mcp_calibration_diagnostics.py tests/test_go2_step_observation.py tests/test_mcp_dance.py tests/test_mcp_settings.py tests/test_pair_travel.py tests/test_live_updates.py tests/test_formation_alignment.py tests/test_formation_layout.py tests/test_relative_position.py tests/test_formation_dialog.py tests/test_main_relative_hold.py tests/test_manual_hold_ui.py
+python -m pytest -q tests/test_fleet_mcp.py tests/test_mcp_simulation.py tests/test_mcp_app.py tests/test_mcp_fleet.py tests/test_mcp_calibration_diagnostics.py tests/test_go2_step_observation.py tests/test_go2_joystick_observation.py tests/test_mcp_stop_review.py tests/test_robot_battery.py tests/test_mcp_dance.py tests/test_mcp_settings.py tests/test_pair_travel.py tests/test_live_updates.py tests/test_formation_alignment.py tests/test_formation_layout.py tests/test_relative_position.py tests/test_formation_dialog.py tests/test_main_relative_hold.py tests/test_manual_hold_ui.py
 ```
 
 ## 连接
+
+如果静止校准多次超过双轮复核门槛，请在本机接管后核对点云，必要时用点云界面精配准、确认并应用。应用时可能自动勾选「保持相对位置」。先取消本地保持，关闭点云和设置窗口，再让客户端初始化。取消保持会保留本次连接的有效标定。重新连接设备后需要重新核对。
 
 启动 Unitree Fleet，点主窗口右下角的 **MCP 设置**。应用启动时不监听网络。首次开启默认仅本机、要求访问令牌、关闭实机控制。
 
@@ -154,13 +156,22 @@ python -m pytest -q tests/test_fleet_mcp.py tests/test_mcp_simulation.py tests/t
 | `robots[id].peak`、`at_release` | 各轴绝对值最大时的带符号变化和撤销输入时的读数。各轴峰值可能出现在不同帧。与末帧对照可发现回弹。 |
 | `robots[id].stick` | 首次及末次提交的非零摇杆值。无非零输入时为 `null`。 |
 | `brake_submitted`、`after_release_s`、`stationary_feedback` | 分别描述本地停车指令提交、撤销输入后的观测时长、两机是否都有连续稳定的位姿反馈。未提交或提前接管时部分字段可能为空。 |
-| `robots[id].sport` | 1.3.0 起被动汇总运动状态、水平速度峰值及四足受力变化。足力缺失时 `unload_reload_cycles` 为 `null`，有读数且未观察到循环则为全零。 |
+| `robots[id].sport`、`robots[id].low_state` | 两个来源的足力观测独立计数。前者还记录运动模式、步态和水平速度峰值，后者复用电量订阅。未提供足力时 `unload_reload_cycles` 为 `null`。 |
+
+**从 1.4.0 起**，摆正或排布时已在容差内，仍会核对两机反馈。若两机均未收到非零输入请求，`packets` 为 0，`brake_submitted` 为 `null`，可同时显示 `stationary_feedback=true`。停车复核检查每台的连续反馈，0.4 秒内相对稳定起点漂移不超过 3 mm / 0.35°。任一台反馈间隔超过 0.20 秒或超出稳定范围，就重新计算该台的稳定时长。若停车后无法确认稳定，保持会被阻断或退出，需现场检查并停止保持。即使已报告里程失败，也要等停后观察结束。
+
+每个来源的 `force_evidence` 有五种情况。`no_data` 表示没有可用足力，`unsupported` 表示没有有效承重帧，`insufficient_coverage` 表示连续样本不足，`loaded_no_cycle` 表示有连续承重但未见完整循环，`cycle_observed` 表示观察到足力循环。结合 `zero_force_samples`、`loaded_force_samples`、`longest_loaded_span_s` 和 `force_min_raw` / `force_max_raw` 判断数据是否有效。全零占位值不能证明四足着地。
+
 
 足力按设备原始顺序记录。一只脚从有载（原始值至少 20）变为低载（不超过 5）后再次有载，且期间仍有足部承重，才计一次循环。阈值用于辅助观察，不代表标定过的力值。重心转移也会改变足力，漏采可能漏掉落脚。里程计和足力都无法独立证明脚掌相对地面的位移。
 
 需要测量行程时使用 `drive_distance`，例如 `forward_m=-0.10` 表示两机后退 10 厘米。工具先检查静止反馈，然后在原有保持控制器中以 0.06 m/s 的名义速度请求直行。两机按起步时的基准机朝向比较进度，行程领先超过 3 mm 时只给领先机减速，最多降低当前速度的四分之一。领先机距目标约 1.2 厘米时两机共同撤销输入，至少留观 0.65 秒并要求 0.4 秒连续稳定的位姿。任一台无进展、掉线、侧偏过大或两机行程差超过 3 厘米时中止，不会自动加速、反向或补走。
 
-在 `fleet_status.travel` 查看最近一次定距任务的 `motion_id`、`phase`、`target_m`、`reason` 和 `drive_packets`。`robots` 按设备 ID 返回各自在确认静止、准备起步后的前向与横向位移及偏航变化。仅当停止后两台里程计读数都在目标 ±1.5 厘米内且通过稳定检查时，阶段才会变成 `completed`。失败时按 `failure_code`、`failure_robot_id` 区分行程差、侧偏、偏航、反向、停车回弹和欠程。`peak_progress_m` 是沿目标方向的最大进度，`rollback_m` 是从峰值回落的距离。失败时 `travel` 保留触发停止的样本，`last_motion` 可另行反映停后观测。仍应在现场核对实际距离和停车状态。
+在 `fleet_status.travel` 查看最近一次定距任务的 `motion_id`、`phase`、`target_m`、`reason` 和 `drive_packets`。`robots` 按设备 ID 返回各自在确认静止、准备起步后的前向与横向位移及偏航变化。仅当停止后两台里程计读数都在目标 ±1.5 厘米内且通过稳定检查时，阶段才会变成 `completed`。失败时按 `failure_code`、`failure_robot_id` 区分行程差、侧偏、偏航、反向、停车回弹和欠程。`peak_progress_m` 是沿目标方向的最大进度，`rollback_m` 是从峰值回落的距离。失败时 `travel` 保留触发停止的样本，`last_motion` 可另行反映停后观测。若至少一路足力覆盖几乎整个定距动作、所有采样中四足都持续有载，且另一路也未记录到循环，即使里程进入容差，也会以 `step_unconfirmed` 结束，不补走。没有可靠足力时仍可报告里程计结果。实际距离和落脚情况需现场确认。
+
+### 对比普通手动摇杆
+
+非编排、非保持的手动摇杆操作结束后，本机日志记录非零输入首值、峰值、末值、持续时间及足力观测。仅在授予本次实机控制权限时，`fleet_status.robots[id].last_manual_stick` 可返回本次设备连接内最近一段已结束的普通手动输入。这里的 `robots` 是设备列表，应按 `id` 查找。重连或断开即清除。若 `first_cycle` 有数据，表示首次观察到完整足力循环时的输入和经过时间。此数据不会被自动当作起步阈值，也不会改变速度上限或触发移动。
 
 ### 双机近距横排
 
@@ -170,7 +181,7 @@ python -m pytest -q tests/test_fleet_mcp.py tests/test_mcp_simulation.py tests/t
 
 MCP 排布通常在位置误差进入 1.5 cm、偏航差进入 1° 时停车，停车后按 2 cm、1.5° 复核。若近距目标的侧向余量不足 5 cm（例如同向 40 cm 横排），位置容差保留为 5 cm，避免为了追到目标而耗尽净空。摆正只调整朝向。停车后需要两台都持续更新位姿并稳定至少 0.4 秒，期间任一台相对停车时漂移超过 1 cm 或 1° 就判为失败。请核对 `slot` 和 `last_motion` 中的实际估计值。
 
-MCP 排布和摆正的运动时限为 5 秒。若误差持续 1.5 秒没有明显减小，会提前停车并报告停滞。近距原地转向和向外微调可维持初始指令幅度，并在接近目标时减速。向内靠近仍按原策略减速。停滞或超时后不再发运动指令，至少留观 0.65 秒，按稳定站位重建保持基准。两秒内仍未稳定则退出保持。
+MCP 排布和摆正的运动时限为 5 秒。若误差持续 1.5 秒没有明显减小，会提前停车并报告停滞。近距原地转向和向外微调可维持初始指令幅度，并在接近目标时减速。只要求向外微调时沿起步时的横轴平移，不因轻微俯仰或扭身叠加前后移动或旋转。向内靠近仍按原策略减速。停滞或超时后不再发运动指令，至少留观 0.65 秒，按稳定站位重建保持基准。两秒内仍未稳定则退出保持。
 
 低于 80 cm 的双机横排要求两机均确认避障开启，近距控制指令限为 0.06 m/s、5°/s。下发前检查未来 0.4 秒内任一台滞后的情况，并额外保留 2 cm。余量不足时可以静止观测，`hold=blocked` 并返回 `hold_error`；运动中若预计净空不足则停止整组。计算不包含实际步态扫掠、现场障碍和真实刹停距离，请在现场留足余量并有人看护。
 
