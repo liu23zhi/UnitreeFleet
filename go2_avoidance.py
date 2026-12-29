@@ -15,6 +15,18 @@ class AvoidanceState:
     detail: str = ""
     read_at: float | None = None
     connection_epoch: int | None = None
+    timed_out: bool = False
+
+    @property
+    def verified_on(self):
+        return self.status == "verified" and self.actual is True
+
+    @property
+    def local_confirmation_possible(self):
+        # A pending change, rejected request or broken transport is not
+        # equivalent to an explicit off reading or a switch service timeout.
+        return ((self.status in ("verified", "mismatch") and self.actual is False)
+                or (self.status == "error" and self.actual is None and self.timed_out))
 
 
 class AvoidanceSession:
@@ -74,15 +86,16 @@ class AvoidanceSession:
             self._intent += 1
         intent = self._intent
 
-        def finish(status, actual=None, detail=""):
+        def finish(status, actual=None, detail="", *, timed_out=False):
             if not self._closed and intent == self._intent:
                 stamp = self._clock() if actual is not None else None
-                self.state = AvoidanceState(requested, actual, status, detail, stamp, self._epoch)
+                self.state = AvoidanceState(requested, actual, status, detail, stamp, self._epoch, timed_out)
                 self._changed(self.state)
             return self.state
 
         if write:
             finish("pending")
+        set_timed_out = False
         try:
             async with self._lock:
                 if self._closed or intent != self._intent:
@@ -93,7 +106,12 @@ class AvoidanceSession:
                         or (write and self._set_id is None)):
                     return finish("unsupported", detail="SDK switch service unavailable")
                 if write:
-                    await self._call({"api_id": self._set_id, "parameter": {"enable": requested}})
+                    try:
+                        await self._call({"api_id": self._set_id, "parameter": {"enable": requested}})
+                    except asyncio.TimeoutError:
+                        # An absent write acknowledgement says nothing about
+                        # the switch. Query once, without repeating the write.
+                        set_timed_out = True
                     if self._closed or intent != self._intent:
                         return self.state
                 data = await self._call({"api_id": self._get_id})
@@ -102,12 +120,14 @@ class AvoidanceSession:
                 if not isinstance(data, dict) or type(data.get("enable")) is not bool:
                     raise ValueError("invalid SDK switch read-back")
                 actual = data["enable"]
-                return finish("verified" if requested is None or actual == requested else "mismatch", actual)
+                detail = "SDK switch SET timed out, state from GET" if set_timed_out else ""
+                return finish("verified" if requested is None or actual == requested else "mismatch", actual, detail)
         except asyncio.CancelledError:
             finish("error", detail="request cancelled")
             raise
         except asyncio.TimeoutError:
-            return finish("error", detail="SDK switch request timed out (timeout)")
+            phase = "SET and GET" if set_timed_out else "GET"
+            return finish("error", detail=f"SDK switch {phase} timed out (timeout)", timed_out=True)
         except NotImplementedError:
             return finish("unsupported", detail="SDK switch service not implemented")
         except ValueError as exc:

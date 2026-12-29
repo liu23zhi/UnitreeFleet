@@ -13,11 +13,60 @@ from formation_layout import (
     normalize_slots,
     outward_axis,
     outward_velocity,
+    plan_column_transition,
     preset_slots,
+    relative_slot,
+    segment_distance,
+    slot_pose,
 )
 
 
 class FormationLayoutTests(unittest.TestCase):
+    def test_close_row_to_column_widens_before_going_around_the_reference(self):
+        origin = (0., 0.)
+        for side in (-1., 1.):
+            for goal in (.80, -.80, .90, 1.25, -1.25):
+                with self.subTest(side=side, goal=goal):
+                    start = FormationSlot(.064405, side * .668189, 1.735)
+                    end = FormationSlot(goal, 0., 0.)
+                    plan = plan_column_transition(start, end)
+                    self.assertEqual(plan.path[0], start)
+                    self.assertEqual(plan.opening, FormationSlot(start.forward_m, side * .90, start.yaw_deg))
+                    self.assertEqual(plan.path[-1], end)
+                    points = [slot_pose(slot)[:2] for slot in plan.path]
+                    self.assertGreater(plan.length_m, math.dist(points[0], points[-1]))
+                    if goal == .80:
+                        self.assertAlmostEqual(segment_distance(origin, points[0], points[-1]), .5379, places=4)
+                        self.assertAlmostEqual(plan.length_m, 1.69, places=2)
+                    for a, b in zip(points[1:], points[2:]):
+                        self.assertGreaterEqual(side * b[1], 0.)
+                        self.assertGreaterEqual(segment_distance(origin, a, b), .80 - 1e-9)
+                        turn = math.atan2(b[1], b[0]) - math.atan2(a[1], a[0])
+                        self.assertLessEqual(abs(math.remainder(turn, math.tau)), math.radians(10.) + 1e-9)
+
+    def test_column_transition_is_only_for_viable_close_rows_and_axial_targets(self):
+        start, end = FormationSlot(0., -.67, 0.), FormationSlot(.80, 0., 0.)
+        for pose in ((0., .419, 0.), (0., .8, 0.), (.55, .50, 0.), (.09, -.69, 21.8),
+                     (0., .43, 10.), (math.inf, .66, 0.), (0., .67, math.nan)):
+            with self.subTest(current=pose):
+                self.assertIsNone(plan_column_transition(FormationSlot(*pose), end))
+        for pose in ((.79, 0., 0.), (.80, .01, 0.), (-.80, 0., .5), (0., .7, 0.),
+                     (10.01, 0., 0.), (math.nan, 0., 0.)):
+            with self.subTest(target=pose):
+                self.assertIsNone(plan_column_transition(start, FormationSlot(*pose)))
+        exact_radius = plan_column_transition(start, FormationSlot(.90, 0., 0.))
+        self.assertNotEqual(exact_radius.path[-2], exact_radius.path[-1])
+
+    def test_column_uses_the_reference_body_frame_and_wraps_heading(self):
+        heading = math.radians(179.)
+        current = relative_slot((1., 2., heading),
+                                (1. + .67 * math.sin(heading), 2. - .67 * math.cos(heading),
+                                 math.radians(-179.)))
+        self.assertAlmostEqual(current.forward_m, 0.)
+        self.assertAlmostEqual(current.left_m, -.67)
+        self.assertAlmostEqual(current.yaw_deg, 2.)
+        self.assertAlmostEqual(segment_distance((1., 2.), (4., 6.), (4., 6.)), 5.)
+
     def test_outward_only_motion_stays_lateral_at_oblique_headings(self):
         for heading in (0., math.radians(46.), math.pi - .005):
             for side in (-1., 1.):

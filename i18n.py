@@ -165,18 +165,30 @@ _EN: dict[str, str] = {
     "格 ({x}, {y})": "Cell ({x}, {y})",
     "{phase} · {detail} · 路点 {index}/{total} · 模拟 {time:.1f} s": "{phase} · {detail} · Waypoint {index}/{total} · Virtual time {time:.1f} s",
     "画面位置是仿真真值，不是失联设备的反馈。": "Displayed positions are simulation truth, not feedback from a disconnected device.",
-    "刷新设备回读": "Read device status",
-    "显示当前连接的最近一次设备回读，不代表已停稳或可以自主出发。": "Last read-back on the current connection; it does not prove standstill or readiness for autonomous movement.",
-    "控制来源": "Control owner",
-    "停止原因": "Stop reason",
-    "避障请求": "Avoidance request",
-    "设备回读": "Device read-back",
-    "回读时间": "Read-back time",
+    "刷新设备回读": "Refresh read-back",
+    "避障以本次连接的回读为准。空闲不代表已停稳或可以自主出发。":
+        "Check the read-back for this connection. Idle does not confirm standstill or readiness for autonomous motion.",
+    "当前控制": "Control",
+    "避障回读": "Avoidance read-back",
+    "上次请求": "Last request",
+    "回读时间": "Read-back age",
+    "上次停止原因": "Last stop",
+    "本次停止原因": "Stop requested",
+    "当前状态": "Current status",
+    "{status}（{names}）  {reason}": "{status} ({names})  {reason}",
+    "、": ", ",
+    "请求开启": "Requested on",
+    "请求关闭": "Requested off",
+    "已开启": "On",
+    "已关闭": "Off",
+    "未知（超时）": "Unknown (timeout)",
+    "不支持": "Unsupported",
     "{age:.1f} 秒前": "{age:.1f} s ago",
     "本机单调时钟 {at:.3f} s（非设备时刻）": "Host monotonic clock {at:.3f} s (not device time)",
     "设备控制与避障状态": "Device control and avoidance",
-    "开启所选 Go2 避障": "Enable avoidance for selected Go2",
-    "关闭所选 Go2 避障…": "Disable avoidance for selected Go2…",
+    "所选 Go2": "Selected Go2",
+    "开启避障": "Enable avoidance",
+    "关闭避障…": "Disable avoidance…",
     "关闭避障": "Disable avoidance",
     "关闭 {names} 的设备避障？这不会关闭急停或地面保护。": "Disable on-device avoidance for {names}? This does not disable emergency stop or ground protection.",
     "空闲": "Idle",
@@ -418,6 +430,8 @@ _EN: dict[str, str] = {
     "间距": "Spacing",
     " 列": " columns",
     "应用预设": "Apply preset",
+    "预设已更改，请先点击「应用预设」核对目标和路线。":
+        "Preset changed. Select Apply preset to review the targets and route.",
     "前进/后退 (cm)": "Forward/back (cm)",
     "左移/右移 (cm)": "Left/right (cm)",
     "朝向 (°)": "Heading (°)",
@@ -425,12 +439,72 @@ _EN: dict[str, str] = {
     "左": "Left",
     "暂无队形目标": "No formation targets",
     "{name}（基准）": "{name} (reference)",
+    "{name}（目标）": "{name} (target)",
+    "目标站位": "Target slots",
+    "本机确认低速微调": "Confirm low-speed adjustment on this computer",
+    "仅摆正方向": "Align heading only",
+    "跟随机原地调整   ·   朝向偏差 {yaw:.1f}°":
+        "Turn the follower in place   ·   Heading error {yaw:.1f}°",
+    "同侧横排微调": "Adjust the row on the same side",
+    "跟随机距目标 {distance:.1f} cm   ·   朝向偏差 {yaw:.1f}°":
+        "Target distance {distance:.1f} cm   ·   Heading error {yaw:.1f}°",
+    "前进 {n:.1f} cm": "forward {n:.1f} cm",
+    "后退 {n:.1f} cm": "back {n:.1f} cm",
+    "左移 {n:.1f} cm": "left {n:.1f} cm",
+    "右移 {n:.1f} cm": "right {n:.1f} cm",
+    "向左转 {n:.1f}°": "turn left {n:.1f}°",
+    "向右转 {n:.1f}°": "turn right {n:.1f}°",
+    "目标修正量（按基准机方向）\n{changes}": "Target correction in the reference frame\n{changes}",
+    "角色": "Role",
+    "基准（原地）": "Reference",
+    "跟随（微调）": "Follower",
+    "限速   平移 {speed:g} cm/s   ·   转向 {rate:g}°/s":
+        "Speed limits   Move {speed:g} cm/s   ·   Turn {rate:g}°/s",
+    "不能依赖设备避障。请在现场核对两机周围和沿途净空。\n请全程看护，随时准备停止移动。":
+        "Do not rely on obstacle avoidance. Check clearance around both robots and along the path on site. Stay ready to stop movement.",
+    "仅本次有效": "This time only",
+    "确认微调": "Confirm adjustment",
+    "↑ 前    ← 左": "↑ Front    ← Left",
+    "起点": "Start",
+    "外移停稳": "Stop and check",
+    "分段转为纵列": "Move to column in stages",
     "仅摆正方向（保持当前站位）": "Align headings only (keep positions)",
     "按队形自动调整": "Apply formation",
     "队形参数无效": "Invalid formation",
-    "当前中心距约 {distance:.1f} cm，跟随机到目标的直线距离约 {travel:.1f} cm。近距只能在同侧横排调整，且需预留转向和停车空间。请重新选择目标。":
-        "Current centre spacing is about {distance:.1f} cm. The target is about {travel:.1f} cm from the follower. "
-        "A close pair must stay side by side, with room to turn and stop. Choose a different target.",
+    "当前中心距 {distance:.1f} cm   ·   朝向差 {yaw:.1f}°   ·   预计行程 {travel:.0f} cm\n"
+    "先沿原侧外移至横向间距 {opening:.0f} cm，停稳复核后沿虚线绕行入列。\n"
+    "请确认两机避障已开启并核对沿途净空。可用「停止移动」中断。":
+        "Current spacing {distance:.1f} cm   ·   Heading gap {yaw:.1f}°   ·   Estimated route {travel:.0f} cm\n"
+        "Move out to {opening:.0f} cm lateral spacing, stop for checks, then follow the dashed arc.\n"
+        "Check the entire path and verify obstacle avoidance on both robots. Use Stop movement to interrupt.",
+    "当前朝向差 {yaw:.1f}°，超出近距上限 {limit:.0f}°。请先人工核对两机站位和朝向。":
+        "The current heading difference of {yaw:.1f}° exceeds the {limit:.0f}° close-range limit. "
+        "Check both positions and headings on site.",
+    "当前站位未满足近距横排的侧向净空和停车余量要求。请先人工核对两机站位。":
+        "Insufficient lateral clearance or stopping margin for a close row. Check both positions on site.",
+    "近距调整需保持同侧横排。分段换列要求从同向横排出发，目标在基准正前或正后至少 80 cm，朝向为 0°。":
+        "Keep close rows on the same side. A staged move to a column requires a parallel row and a target at least "
+        "80 cm directly ahead of or behind the reference, with a heading of 0°.",
+    "请在本机核对双机站位并重新预览换列路线。":
+        "Check the two positions on the desktop and preview the route to the column again.",
+    "跟随机正在沿原侧外移，基准机保持原地。":
+        "The follower is moving sideways away from the stationary reference.",
+    "外移已停车，正在复核双机站位。": "Stopped after moving out. Checking both positions.",
+    "已确认外移停稳，正在绕行至纵列。": "Both robots have settled. Moving around the reference into the column.",
+    "换列完成，已按停车复核后的站位建立保持。": "Column complete. Holding the verified positions after braking.",
+    "换列时基准、朝向或控制状态变化，已停止整组移动。":
+        "Reference pose, heading or control state changed during the maneuver. Group movement stopped.",
+    "跟随机偏离预览路线，已停止换列。": "The follower left the previewed route. Maneuver stopped.",
+    "外移时两机反而靠近，已停止换列。": "Spacing decreased during the outward move. Maneuver stopped.",
+    "外移后横向间距不足，已停止换列。": "Insufficient lateral spacing after moving out. Maneuver stopped.",
+    "绕行时中心距不足 80 cm，已停止换列。": "Centre spacing dropped below 80 cm on the arc. Maneuver stopped.",
+    "绕行路径净空不足，已停止换列。": "Insufficient clearance on the arc. Maneuver stopped.",
+    "已收到队形排布，准备自动调整。": "Formation received. Preparing to move.",
+    "队形调整未开始。{error}": "Formation adjustment did not start. {error}",
+    "正在准备队形调整…": "Preparing formation adjustment…",
+    "已取消队形调整，将按当前站位保持。": "Formation adjustment cancelled. Holding current positions.",
+    "手动输入已取消队形调整，将按当前站位保持。":
+        "Manual input cancelled the adjustment. Holding current positions.",
     "检测到设备间距过近（{distance_cm:.1f} cm），已停止队形调整。请先手动将设备分开到至少 80 cm 后重试。":
         "Formation stopped at {distance_cm:.1f} cm. Separate the robots by at least 80 cm before retrying.",
     "正在读取当前站位，收到位姿后打开队形排布…": "Reading robot positions before opening the layout…",
@@ -449,6 +523,10 @@ _EN: dict[str, str] = {
         "Obstacle avoidance stays unchanged. Check the surroundings.\nThe robots will turn slowly. Continue?",
     "队形位姿过期或不同步，已停止整组移动。": "Stale or unsynchronized poses. Group movement stopped.",
     "MCP 移动要求所有设备的避障均已确认开启。": "MCP motion requires verified obstacle avoidance on all devices.",
+    "「{name}」的避障已关闭。近距保持和换列要求两台设备均确认开启避障。":
+        "Obstacle avoidance is off on {name}. Both robots must have it verified on for close holds and column moves.",
+    "近距保持和换列需要两台设备均已确认开启避障，请检查避障回读。":
+        "Check obstacle avoidance on both robots. Close holds and column moves require it to be verified on.",
     "请在本机确认设备已恢复站立后重新启动保持。": "Confirm standing locally, then restart the hold.",
     "实时站位已变化，目标超出 MCP 调整范围。": "Updated positions exceed the MCP adjustment limits.",
     "摆正时设备间距不足，已停止整组移动。": "Insufficient clearance during alignment. Group movement stopped.",
@@ -467,6 +545,30 @@ _EN: dict[str, str] = {
     "停车后站位未稳定，未更新保持基准。": "Positions did not settle after braking. The hold reference was not updated.",
     "外移时前后偏差或朝向超限，已停止整组移动。": "Too much fore/aft or heading drift during the sidestep. Group movement stopped.",
     "停车指令未完整提交，请现场确认设备状态。": "Some stop commands were not submitted. Check the robots on site.",
+    "已在目标容差内，正在静止复核双机站位。":
+        "Within tolerance. Checking both positions without moving.",
+    "站位复核通过，已在目标容差内，未发送移动指令。":
+        "Both positions verified within tolerance. No movement commands sent.",
+    "站位复核未通过，未发送移动指令。": "Position check failed. No movement commands sent.",
+    "等待本机确认本次低速微调，{seconds:g} 秒未确认将取消。":
+        "Waiting for local confirmation. The adjustment will be cancelled after {seconds:g} seconds.",
+    "仅本次低速微调，请现场看护，可随时停止移动。":
+        "One low-speed adjustment in progress. Supervise on site and use Stop movement to interrupt.",
+    "本次微调已取消，未发送移动指令。": "Adjustment cancelled. No movement commands sent.",
+    "本次摆正已完成，朝向差 {yaw:.1f}°。": "Headings aligned. Remaining difference {yaw:.1f}°.",
+    "近距保持驾驶仍需两机避障均确认开启。": " Driving in close formation still requires verified avoidance on both robots.",
+    "本次微调已完成。位置误差 {cm:.1f} cm，朝向差 {yaw:.1f}°。":
+        "Adjustment complete. Position error {cm:.1f} cm, heading error {yaw:.1f}°.",
+    "避障状态已变化，本次微调确认已失效。":
+        "Obstacle avoidance changed. The confirmation for this adjustment has expired.",
+    "确认期间站位已变化，请重新核对队形。":
+        "Positions changed while awaiting confirmation. Check the formation again.",
+    "站位变化超出本次低速微调范围，已停止整组移动。":
+        "The robots moved outside the confirmed adjustment limits. Group movement stopped.",
+    "本机微调仅限同侧横排，单次不超过 20 cm 和 15°。请核对站位和避障。":
+        "Local corrections require a same-side row and are limited to 20 cm and 15°. Check positions and avoidance.",
+    "自动摆正完成，已建立新的队形。": "Headings aligned. Holding the new formation.",
+    "排布完成，已建立新的队形。": "Layout complete. Holding the new formation.",
     "点云校准": "Calibrate point clouds",
     "已校准": "Calibrated",
     "请先校准当前选中的所有 Go2": "Calibrate all selected Go2 robots first.",

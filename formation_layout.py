@@ -23,10 +23,13 @@ MIN_CENTER_CLEARANCE_M = 0.40
 _HALF_LENGTH_M = .35
 _HALF_WIDTH_M = .155
 _SIDE_GAP_M = MIN_CENTER_CLEARANCE_M - 2 * _HALF_WIDTH_M
-_ROW_YAW_LIMIT = math.radians(15.)
+ROW_YAW_LIMIT_DEG = 15.
+_ROW_YAW_LIMIT = math.radians(ROW_YAW_LIMIT_DEG)
 _ROW_RESERVE_M = .02
 CLOSE_SPEED_MPS = .06
 CLOSE_YAW_RATE = math.radians(5.)
+_COLUMN_OPENING_M = .90
+_COLUMN_ARC_STEP = math.radians(10.)
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,70 @@ def compact_path_ok(reference, current, target):
     # the same reserve required by the prospective movement check.
     side = row_side(reference, current, reserve_m=_ROW_RESERVE_M)
     return bool(side and side == row_side(reference, target))
+
+
+@dataclass(frozen=True)
+class ColumnTransition:
+    """One confirmed desktop maneuver, expressed in the fixed leader frame."""
+    path: tuple[FormationSlot, ...]
+
+    @property
+    def opening(self):
+        return self.path[1]
+
+    @property
+    def length_m(self):
+        return sum(math.hypot(b.forward_m - a.forward_m, b.left_m - a.left_m)
+                   for a, b in zip(self.path, self.path[1:]))
+
+
+def plan_column_transition(current: FormationSlot, target: FormationSlot) -> ColumnTransition | None:
+    """Leave a close row sideways, then follow short chords to the front or rear.
+
+    Only the outward leg is a compact maneuver. The remaining legs stay
+    outside the ordinary 80 cm radius, including the interior of each chord.
+    """
+    start = slot_pose(current)
+    end = slot_pose(target)
+    if (not all(math.isfinite(x) for x in (*start, *end))
+            or math.hypot(*start[:2]) >= DEFAULT_SPACING_M
+            or abs(start[1]) <= abs(start[0])
+            or not DEFAULT_SPACING_M <= abs(end[0]) <= MAX_LAYOUT_OFFSET_M
+            or end[1] != 0. or end[2] != 0.):
+        return None
+    side = row_side((0., 0., 0.), start, reserve_m=_ROW_RESERVE_M)
+    if not side or abs(current.yaw_deg) > ROW_YAW_LIMIT_DEG:
+        return None
+    opening = FormationSlot(current.forward_m, side * _COLUMN_OPENING_M, current.yaw_deg)
+    radius = math.hypot(opening.forward_m, opening.left_m)
+    first = math.atan2(opening.left_m, opening.forward_m)
+    last = 0. if target.forward_m > 0 else side * math.pi
+    count = math.ceil(abs(last - first) / _COLUMN_ARC_STEP)
+    path = [current, opening]
+    for i in range(1, count):
+        angle = first + (last - first) * i / count
+        path.append(FormationSlot(radius * math.cos(angle), radius * math.sin(angle), 0.))
+    if abs(target.forward_m) != radius:
+        path.append(FormationSlot(math.copysign(radius, target.forward_m), 0., 0.))
+    path.append(target)
+    return ColumnTransition(tuple(path))
+
+
+def relative_slot(reference, follower):
+    """Convert two world poses (metres/radians) to a leader-relative slot."""
+    dx, dy = follower[0] - reference[0], follower[1] - reference[1]
+    c, s = math.cos(reference[2]), math.sin(reference[2])
+    return FormationSlot(c * dx + s * dy, -s * dx + c * dy,
+                         math.degrees(math.remainder(follower[2] - reference[2], math.tau)))
+
+
+def segment_distance(point, start, end):
+    """Minimum planar distance from a point to the entire closed segment."""
+    x, y = point[0] - start[0], point[1] - start[1]
+    vx, vy = end[0] - start[0], end[1] - start[1]
+    length_sq = vx * vx + vy * vy
+    t = min(1., max(0., (x * vx + y * vy) / length_sq)) if length_sq else 0.
+    return math.hypot(x - t * vx, y - t * vy)
 
 
 def outward_axis(reference, current, target):
@@ -318,8 +385,13 @@ __all__ = [
     "DEFAULT_SPACING_M",
     "CLOSE_SPEED_MPS",
     "CLOSE_YAW_RATE",
+    "ROW_YAW_LIMIT_DEG",
     "compact_path_ok",
     "compact_commands",
+    "ColumnTransition",
+    "plan_column_transition",
+    "relative_slot",
+    "segment_distance",
     "layout_clearance_ok",
     "row_side",
     "slot_pose",

@@ -1,15 +1,18 @@
 import asyncio
-import json
 import logging
 import math
 import os
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 
 with patch("logging.handlers.RotatingFileHandler",
@@ -18,6 +21,7 @@ with patch("logging.handlers.RotatingFileHandler",
         ROBOT_TYPE_GO2, STATUS_CONNECTED, RobotInfo, RobotManager,
         _FORMATION_CRUISE_SPEED_MPS, _FORMATION_JOYSTICK_YAW_RATE_RAD_S,
     )
+from formation_layout import FormationSlot, plan_column_transition
 from go2_avoidance import AvoidanceState
 from unitree_webrtc_connect.constants import RTC_TOPIC, SPORT_CMD
 
@@ -205,6 +209,376 @@ class FormationAlignmentTests(unittest.TestCase):
         self.assertFalse(state["moving"])
         for rid in self.ids:
             self.assertEqual(self._moves(rid)[-1], {"x": 0., "y": 0., "z": 0.})
+
+    def _local_pair(self, *, yaw=6., forward=0., left=-.774, mcp=False):
+        # One verified-off read and one timeout, as in the desktop incident.
+        self.readings = {"reference": AvoidanceState(False, False, "verified"),
+                         "follower": AvoidanceState(False, None, "error", timed_out=True)}
+        self.manager.avoidance_state = self.readings.__getitem__
+        self.requests = []
+        self.manager.local_adjustment_requested.connect(self.requests.append, Qt.ConnectionType.DirectConnection)
+        self.initial = (forward, left - 1., math.radians(yaw))
+        return self._hold(follower=self.initial, mcp=mcp)
+
+    def _ask_local(self, left=None):
+        layout = None if left is None else {"reference": (0., 0., 0.), "follower": (0., left, 0.)}
+        self.manager.start_manual_formation(
+            self.ids, layout=layout, straighten=layout is None, prompt_local=True).result(1)
+
+    def test_near_local_already_aligned_reviews_without_stick_sport_or_avoidance_writes(self):
+        state = self._local_pair(yaw=.8117, forward=.035288, left=-.774091)
+        for target in (None, -.78):
+            started = time.monotonic()
+            self._ask_local(target)
+            self.assertTrue(self._wait_until(lambda: state["formation_result"] == "aligned",
+                                             follower=self.initial))
+            self.assertGreaterEqual(time.monotonic() - started, .40)
+            self.assertIs(self.manager._manual_hold_state, state)
+            self.assertFalse(self.requests)
+            for robot in self.robots.values():
+                self.assertFalse(any(topic in (RTC_TOPIC["WIRELESS_CONTROLLER"], RTC_TOPIC["SPORT_MOD"],
+                                               RTC_TOPIC["OBSTACLES_AVOID"])
+                                     for topic, *_ in robot.conn.datachannel.pub_sub.published))
+
+    def test_local_review_cannot_fall_through_to_motion_after_a_transient(self):
+        state = self._local_pair(yaw=2., left=.78)
+        self._ask_local()
+        self.assertTrue(self._wait_until(lambda: "review_frames" in state, follower=self.initial))
+        # A new out-of-band sample followed by an immediate rebound must stick.
+        self._publish_pose("follower", 0., -.22, math.radians(4.))
+        self._publish_pose("follower", *self.initial)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None, follower=self.initial))
+        self.assertEqual(state["formation_result"], "failed")
+        self.assertFalse(self.requests)
+        self.assertFalse(self._moves("follower"))
+
+    def test_local_confirmation_is_for_one_motion_only_and_a_no_does_not_retry(self):
+        state = self._local_pair()
+        self._ask_local()
+        self.assertTrue(self._wait_until(lambda: bool(self.requests), follower=self.initial))
+        first = self.requests[0]
+        self.assertTrue(first.straighten)
+        self.assertAlmostEqual(first.turn_deg, 6.)
+        self.assertFalse(self._wait_until(lambda: bool(self._moves("follower")), follower=self.initial, timeout=.15))
+        first.decision.set_result(True)
+        self.assertTrue(self._wait_until(lambda: state["moving"], follower=self.initial))
+        turn = self._moves("follower")[-1]
+        self.assertEqual((turn["x"], turn["y"]), (0., 0.))
+        self.assertLess(turn["z"], 0.)
+        self.assertLessEqual(abs(turn["z"]), math.radians(5.))
+        pose = (*self.initial[:2], 0.)
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "aligned", follower=pose))
+        sent = len(self._moves("follower"))
+        self._ask_local(-.68)
+        self.assertTrue(self._wait_until(lambda: len(self.requests) == 2, follower=pose))
+        self.assertIsNot(first, self.requests[1])
+        self.requests[1].decision.set_result(False)
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "cancelled", follower=pose))
+        self.assertEqual(len(self._moves("follower")), sent)
+        self.assertIsNone(state["formation_spec"])
+        self.assertFalse(any(any(cmd.values()) for cmd in self._moves("reference")))
+
+    def test_local_row_is_speed_limited_and_stops_on_changed_avoidance(self):
+        state = self._local_pair(yaw=0., left=-.66)
+        self._ask_local(-.78)
+        self.assertTrue(self._wait_until(lambda: bool(self.requests), follower=self.initial))
+        self.assertAlmostEqual(self.requests[0].distance_m, .12)
+        self.requests[0].decision.set_result(True)
+        self.assertTrue(self._wait_until(lambda: state["moving"], follower=self.initial))
+        cmd = self._moves("follower")[-1]
+        self.assertLess(cmd["y"], 0.)
+        self.assertLessEqual(math.hypot(cmd["x"], cmd["y"]), .060001)
+        self.readings["follower"] = AvoidanceState(True, None, "pending")
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None, follower=self.initial))
+        self._assert_group_stopped(state)
+        self.assertIn("避障", state["hold_error"])
+
+    def test_local_confirmation_does_not_survive_a_stop(self):
+        state = self._local_pair()
+        self._ask_local()
+        self.assertTrue(self._wait_until(lambda: bool(self.requests), follower=self.initial))
+        self.manager.cancel_manual_formation(self.ids).result(1)
+        self.assertTrue(self._wait_until(self.requests[0].decision.cancelled, follower=self.initial))
+        self.assertEqual(state["formation_result"], "cancelled")
+        self.assertFalse(self._moves("follower"))
+
+    def test_local_confirmation_does_not_follow_displaced_robots(self):
+        state = self._local_pair()
+        self._ask_local()
+        self.assertTrue(self._wait_until(lambda: bool(self.requests), follower=self.initial))
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(.03, *self.initial[1:])))
+        self.assertTrue(self.requests[0].decision.cancelled())
+        self.assertIn("确认期间", state["hold_error"])
+        self.assertFalse(self._moves("follower"))
+
+    def test_local_confirmation_timeout_never_arms_motion(self):
+        state = self._local_pair()
+        with patch("backend._LOCAL_CONFIRMATION_S", .12):
+            self._ask_local()
+            self.assertTrue(self._wait_until(lambda: state["formation_result"] == "cancelled",
+                                             follower=self.initial))
+        self.assertTrue(self.requests[0].decision.cancelled())
+        self.assertFalse(self._moves("follower"))
+
+    def test_opening_to_80_cm_requires_movement_even_if_within_five_cm(self):
+        state = self._local_pair(yaw=0.)
+        self._ask_local(-.80)
+        self.assertTrue(self._wait_until(lambda: bool(self.requests), follower=self.initial))
+        self.requests[0].decision.set_result(False)
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "cancelled", follower=self.initial))
+        self.assertFalse(self._moves("follower"))
+
+    def test_long_local_move_is_not_confirmable(self):
+        state = self._local_pair(left=-.66)
+        self._ask_local(-.95)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None, follower=self.initial))
+        self.assertEqual(state["formation_result"], "failed")
+        self.assertFalse(self.requests)
+        self.assertFalse(self._moves("follower"))
+
+    def test_unrelated_sdk_error_cannot_grant_local_confirmation(self):
+        state = self._local_pair()
+        self.readings["follower"] = AvoidanceState(False, None, "error", detail="transport error")
+        self._ask_local()
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None, follower=self.initial))
+        self.assertIn("避障", state["hold_error"])
+        self.assertFalse(self.requests)
+        self.assertFalse(self._moves("follower"))
+
+    def test_close_request_cannot_be_promoted_to_ordinary_speed_by_pose_noise(self):
+        state = self._local_pair(left=.799)
+        self._ask_local()
+        shifted = (0., -.199, self.initial[2])
+        self.assertTrue(self._wait_until(lambda: bool(self.requests), follower=shifted))
+        self.assertFalse(self._moves("follower"))
+        self.requests[0].decision.set_result(True)
+        self.assertTrue(self._wait_until(lambda: state["moving"], follower=shifted))
+        self.assertLessEqual(abs(self._moves("follower")[-1]["z"]), math.radians(5.))
+
+    def test_stationary_after_confirmation_does_not_use_pre_dialog_turn_threshold(self):
+        state = self._local_pair(yaw=3.5)
+        self._ask_local()
+        self.assertTrue(self._wait_until(lambda: bool(self.requests), follower=self.initial))
+        self.requests[0].decision.set_result(True)
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "aligned",
+                                         follower=(*self.initial[:2], math.radians(2.6))))
+        self.assertFalse(self._moves("follower"))
+
+    def _confirm_widen_to_eighty(self):
+        state = self._local_pair(yaw=0.)
+        self._ask_local(-.80)
+        self.assertTrue(self._wait_until(lambda: bool(self.requests), follower=self.initial))
+        self.requests[0].decision.set_result(True)
+        self.assertTrue(self._wait_until(lambda: state["moving"], follower=self.initial))
+        self.assertTrue(self._wait_until(lambda: not state["moving"], follower=(0., -1.801, 0.)))
+        return state
+
+    def test_local_stop_review_must_not_hide_a_crossing_below_eighty_cm(self):
+        state = self._confirm_widen_to_eighty()
+        self._publish_pose("follower", 0., -1.799, 0.)
+        self._publish_pose("follower", 0., -1.801, 0.)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -1.801, 0.)))
+        self._assert_group_stopped(state)
+
+    def test_widening_permission_does_not_grant_subsequent_hold_driving(self):
+        state = self._confirm_widen_to_eighty()
+        pose = (0., -1.801, 0.)
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "aligned", follower=pose))
+        count = len(self._moves("follower"))
+        self.manager.update_manual_relative_position_input(self.ids, 0., .6, 0.).result(1)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None, follower=pose))
+        self.assertEqual(len(self._moves("follower")), count)
+        self.assertIn("避障", state["hold_error"])
+
+    def test_recovery_is_never_sent_by_stationary_review(self):
+        state = self._local_pair(yaw=1.)
+        self.robots["follower"].needs_recovery = True
+        self._ask_local()
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None, follower=self.initial))
+        self.assertIn("站立", state["hold_error"])
+        self.assertFalse(self._moves("follower"))
+        self.assertFalse(any(topic == RTC_TOPIC["SPORT_MOD"] for topic, *_ in
+                             self.robots["follower"].conn.datachannel.pub_sub.published))
+
+    def test_mcp_cannot_request_a_desktop_exception_even_within_tolerance(self):
+        self._local_pair(yaw=0., mcp=True)
+        with self.assertRaisesRegex(RuntimeError, "MCP"):
+            self._ask_local()
+        self.assertFalse(self.requests)
+        self.assertFalse(self._moves("follower"))
+
+    def _column_request(self, *, mcp=False):
+        self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")
+        state = self._hold(mcp=mcp, follower=(0., -.33, 0.))
+        return state, dict(layout={"reference": (0., 0., 0.), "follower": (.80, 0., 0.)},
+                           column_start=FormationSlot(0., .67, 0.))
+
+    def _column_brake(self):
+        state, request = self._column_request()
+        self.manager.start_manual_formation(self.ids, **request).result(1)
+        self.assertTrue(self._wait_until(lambda: state["moving"], follower=(0., -.33, 0.)))
+        self.assertTrue(self._wait_until(lambda: not state["moving"], follower=(0., -.12, 0.)))
+        moves = self._moves("follower")
+        self.assertTrue(any(cmd["y"] for cmd in moves))
+        self.assertTrue(all(cmd["x"] == cmd["z"] == 0. and 0. <= cmd["y"] <= .060001 for cmd in moves))
+        self.assertFalse(any(moves[-1].values()))
+        self.assertIsNone(state["formation_result"])
+        return state
+
+    def test_column_reviews_both_stops_and_uses_one_request_through_the_arc(self):
+        state = self._column_brake()
+        spec, revision = state["formation_spec"], state["formation_revision"]
+        plan = plan_column_transition(spec["column_start"], FormationSlot(.80, 0., 0.))
+        resume = time.monotonic()
+        self.assertTrue(self._wait_until(lambda: state["moving"], follower=(0., -.12, 0.)))
+        self.assertGreaterEqual(time.monotonic() - resume, .38)
+        self.assertGreater(self._moves("follower")[-1]["x"], 0.)
+        for slot in plan.path[2:-1]:
+            self.assertIs(state["formation_spec"], spec)
+            self.assertEqual(state["formation_revision"], revision)
+            self.assertIsNone(state["formation_result"])
+            count = len(self._moves("follower"))
+            self.assertTrue(self._wait_until(lambda n=count: len(self._moves("follower")) >= n + 2,
+                                             follower=(slot.forward_m, slot.left_m - 1., 0.)))
+        final = (.83, -1., 0.)
+        self.assertTrue(self._wait_until(lambda: not state["moving"], follower=final))
+        self.assertIsNone(state["formation_result"])
+        brake = time.monotonic()
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "aligned", follower=final))
+        self.assertGreaterEqual(time.monotonic() - brake, .38)
+        self.assertIsNone(state["formation_spec"])
+        self.assertFalse(any(any(cmd.values()) for cmd in self._moves("reference")))
+        self.assertFalse(any(self._moves("follower")[-1].values()))
+        self.assertTrue(all(math.hypot(cmd["x"], cmd["y"]) <= .120001 for cmd in self._moves("follower")))
+
+    def test_cancel_at_opening_stop_cannot_launch_column_arc(self):
+        state = self._column_brake()
+        self.manager.cancel_manual_formation(self.ids).result(1)
+        self.assertFalse(self._wait_until(lambda: state["moving"], follower=(0., -.12, 0.), timeout=.65))
+        self.assertEqual(state["formation_result"], "cancelled")
+        self.assertFalse(any(cmd["x"] for cmd in self._moves("follower")))
+
+    def test_column_drift_after_opening_stop_does_not_begin_arc(self):
+        state = self._column_brake()
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.105, 0.)))
+        self._assert_group_stopped(state)
+        self.assertIn("停车后", state["hold_error"])
+        self.assertFalse(any(cmd["x"] for cmd in self._moves("follower")))
+
+    def _transient_column_pose(self, follower):
+        # Queue both accepted samples on the same loop turn, before the
+        # controller can poll the latest pose again.
+        async def burst():
+            self._publish_pose("reference")
+            self._publish_pose("follower", *follower)
+            self._publish_pose("follower", 0., -.12, 0.)
+            await asyncio.sleep(0)
+        self.manager._submit(burst()).result(1)
+
+    def test_column_catches_rebound_between_two_stop_review_ticks(self):
+        state = self._column_brake()
+        self._transient_column_pose((0., -.105, 0.))
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.12, 0.), timeout=.75))
+        self._assert_group_stopped(state)
+        self.assertIn("停车后", state["hold_error"])
+        self.assertFalse(any(cmd["x"] for cmd in self._moves("follower")))
+
+    def test_column_catches_clearance_loss_between_orbit_ticks(self):
+        state = self._column_brake()
+        self.assertTrue(self._wait_until(lambda: state["moving"], follower=(0., -.12, 0.)))
+        self._transient_column_pose((0., -.21, 0.))
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.12, 0.), timeout=.75))
+        self._assert_group_stopped(state)
+        self.assertIn("80 cm", state["hold_error"])
+
+    def test_column_keeps_both_avoidance_checks_after_leaving_close_range(self):
+        state = self._column_brake()
+        self.assertTrue(self._wait_until(lambda: state["moving"], follower=(0., -.12, 0.)))
+        self.manager.avoidance_state = lambda rid: AvoidanceState(True, rid != "reference", "verified")
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.12, 0.)))
+        self._assert_group_stopped(state)
+        self.assertIn("避障", state["hold_error"])
+        self.assertNotIn("MCP", state["hold_error"])
+
+    def test_column_disallows_avoidance_override_or_unverified_start(self):
+        state, request = self._column_request()
+        with self.assertRaises(ValueError):
+            self.manager.start_manual_formation(self.ids, disable_avoidance=True, **request)
+        self.manager.avoidance_state = lambda rid: AvoidanceState(False, False, "verified")
+        with self.assertRaisesRegex(RuntimeError, "reference.*避障已关闭"):
+            self.manager.start_manual_formation(self.ids, **request).result(1)
+        self.assertIsNone(state["formation_spec"])
+        self.assertFalse(self._moves("follower"))
+
+    def test_column_cannot_be_requested_from_an_mcp_hold(self):
+        state, request = self._column_request(mcp=True)
+        with self.assertRaises(ValueError):
+            self.manager.start_manual_formation(self.ids, **request)
+        self.assertIsNone(state["formation_spec"])
+        self.assertFalse(self._moves("follower"))
+
+    def test_column_does_not_start_from_a_stale_preview(self):
+        state, request = self._column_request()
+        request["column_start"] = FormationSlot(0., .58, 0.)
+        self.manager.start_manual_formation(self.ids, **request).result(1)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.33, 0.)))
+        self.assertIn("预览", state["hold_error"])
+        self.assertFalse(self._moves("follower"))
+
+    def test_column_waits_for_the_solver_even_after_manual_input_cancels_its_task(self):
+        started, release = threading.Event(), threading.Event()
+        self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")
+
+        async def attach(rid, callback):
+            callback(np.array([[0., 0., .1]]),
+                     SimpleNamespace(frame_id="odom", robot_center=(0., 0., .3)))
+
+        def solve(**kwargs):
+            started.set()
+            release.wait(4)
+            return SimpleNamespace(provisional=True, poses=())
+
+        # Cross the compact boundary during the idle fit. The manual input
+        # may interrupt it, but a new automatic layout must wait for the CPU.
+        far, near = (0., -.199, 0.), (0., -.201, 0.)
+        with (patch.multiple("backend", _AUTO_CORRECTION_IDLE_S=0., _AUTO_CORRECTION_INTERVAL_S=300.,
+                             _AUTO_CORRECTION_MIN_FRAMES=1, _AUTO_CORRECTION_MIN_POINTS=1),
+              patch.object(self.manager, "_attach_lidar_preview", side_effect=attach),
+              patch.object(self.manager, "_detach_lidar_preview", new=AsyncMock()),
+              patch("lidar_mapping.estimate_planar_preview", side_effect=solve)):
+            try:
+                state = self._hold(follower=far)
+                self.assertTrue(self._wait_until(started.is_set, follower=far))
+                task = state["auto_correction_task"]
+                self.manager.update_manual_relative_position_input(self.ids, 0., .02, 0.).result(1)
+                self.assertTrue(self._wait_until(lambda: state["moving"], follower=far))
+                self.manager.update_manual_relative_position_input(self.ids, 0., 0., 0.).result(1)
+                self.assertTrue(self._wait_until(task.cancelled, follower=near))
+                count = len(self._moves("follower"))
+                self.manager.start_manual_formation(
+                    self.ids, layout={"reference": (0., 0., 0.), "follower": (.80, 0., 0.)},
+                    column_start=FormationSlot(0., .799, 0.)).result(1)
+                self.assertFalse(self._wait_until(lambda: len(self._moves("follower")) > count,
+                                                  follower=near, timeout=.20))
+            finally:
+                release.set()
+            self.assertTrue(self._wait_until(lambda: state["moving"], follower=near))
+            self.assertGreater(self._moves("follower")[-1]["y"], 0.)
+
+    def test_close_row_never_switches_to_an_unpreviewed_column_automatically(self):
+        state, request = self._column_request()
+        self.manager.start_manual_formation(self.ids, layout=request["layout"]).result(1)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.33, 0.)))
+        self.assertEqual(state["formation_result"], "failed")
+        self.assertFalse(self._moves("follower"))
 
     def test_close_row_with_asymmetric_feedback_settles_after_both_update(self):
         self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")
@@ -652,11 +1026,13 @@ class FormationAlignmentTests(unittest.TestCase):
 
     def test_near_row_requires_verified_avoidance_before_heading_alignment(self):
         follower = (-.07, -.30, math.radians(4.))
-        self._hold(follower=follower)
+        state = self._hold(follower=follower)
         self.manager.start_manual_formation(self.ids, straighten=True).result(1)
         self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
                                          follower=follower))
         self.assertFalse(self._moves("follower"))
+        self.assertIn("避障", state["hold_error"])
+        self.assertNotIn("MCP", state["hold_error"])
 
     @patch.object(RobotManager, "avoidance_state", lambda self, rid: AvoidanceState(True, True, "verified"))
     def test_close_row_straightens_without_lateral_commands_or_orbit(self):

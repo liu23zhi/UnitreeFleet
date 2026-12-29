@@ -91,6 +91,18 @@ Next time, `📂 Load Preset` → pick it → all robots connect at once.
 
 Choose **Edit preset** to rename a preset, edit robot connection details, or reorder the devices offline. **Overwrite** updates the original preset without connecting. Selecting an existing name in **Save Preset** replaces its entire device list.
 
+### Local adjustments for two Go2s
+
+For a close, same-side row, the desktop checks both positions for at least 0.4 seconds without moving if the requested heading is within 3° and any requested translation is within 5 cm. A move out to regular spacing must still reach at least 80 cm.
+
+If avoidance is off or its read-back times out, the desktop can ask for confirmation of a single same-side correction of up to 20 cm and 15°. Verify the robots and path on site and supervise the entire adjustment. The follower is limited to 6 cm/s and 5°/s. The dialog defaults to cancel and expires after 30 seconds. A change in avoidance or a loss of feedback invalidates the confirmation. The software leaves avoidance settings unchanged. Confirmation never carries over to driving, column transitions, automatic dance recovery or MCP.
+
+### Moving two Go2s from a close row into a column
+
+In the desktop formation editor, choose the column preset and select **Apply preset**. For a pair less than 80 cm apart, the lateral spacing must exceed the fore/aft offset, the heading difference must be within 15°, and both robots must have enough side clearance. Set the follower's target at least 80 cm directly ahead of or behind the reference, with a relative heading of 0°. Check the entire path and stopping space on site before selecting **Move to column in stages**.
+
+The reference stays still. The follower moves out on its own side at up to 0.06 m/s, targeting 90 cm of lateral spacing. Both robots must settle for at least 0.4 seconds with at least 84 cm of lateral spacing before the follower takes the dashed route at up to 0.12 m/s. The controller checks the 80 cm minimum centre spacing on each segment of that route and verifies the final stop before resuming position hold. Both robots need fresh pose feedback and verified obstacle avoidance throughout. Use **Stop movement** or cancel the hold to interrupt.
+
 ### MCP choreography and control
 
 Open **MCP settings** in the bottom right. The server starts only when enabled. It defaults to loopback at `http://127.0.0.1:18765/mcp` with a bearer token. **Allow LAN access** binds one port on all IPv4 interfaces (`0.0.0.0`). Remote clients use the host's actual IP address. HTTP is unencrypted and clients on other subnets can connect if routing and firewall rules permit. If you disable authentication, every client that can reach the endpoint can use the enabled tools.

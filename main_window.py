@@ -16,7 +16,7 @@ import logging
 import math
 import os
 import time
-from concurrent.futures import CancelledError, Future
+from concurrent.futures import CancelledError, Future, InvalidStateError
 from html import escape
 from typing import Dict, List, Optional
 
@@ -50,6 +50,7 @@ from dialogs import (AddByIPDialog, AutoAddDialog, ConfirmDeleteDialog,
                      EditRobotDialog, PresetEditorDialog)
 from mapping_dialog import MappingDialog
 from formation_dialog import FormationLayoutDialog
+from formation_layout import FormationSlot, plan_column_transition
 from live_preview_panel import LivePreviewPanel
 from mcp_controller import MCPController
 from mcp_settings import MCPSettingsDialog
@@ -1893,6 +1894,7 @@ class ControlPanel(QWidget):
         self._manual_hold_future: Optional[Future] = None
         self._layout_startup: Optional[Future] = None
         self._input_context = None
+        self._gesture_ready_hold = None
         self._pending_dance_resume = None
         self._dance_resume_timer = QTimer(self)
         self._dance_resume_timer.setSingleShot(True)
@@ -2205,6 +2207,7 @@ class ControlPanel(QWidget):
         self._mgr.relative_position_status.connect(self._on_manual_hold_status)
         self._mgr.relative_position_failed.connect(self._on_manual_hold_failed)
         self._mgr.relative_position_preempted.connect(self._on_manual_hold_preempted)
+        self._mgr.local_adjustment_requested.connect(self._confirm_local_adjustment)
 
     def _update_manual_hold_controls(self):
         robots = [self._mgr.get_robot(rid) for rid in self._robot_ids]
@@ -2261,7 +2264,8 @@ class ControlPanel(QWidget):
             panel.release_all()
         if any((self._lx, self._ly, self._rx, self._ry)):
             self._on_joystick_changed(0.0, 0.0, 0.0, 0.0)
-        if stop_joystick and pending_joystick_stop and self._input_context:
+        if (stop_joystick and pending_joystick_stop and self._input_context
+                and getattr(self, "_zero_send_count", 0) == 0):
             self._mgr.send_joystick(list(self._input_context), 0.0, 0.0, 0.0, 0.0,
                                     context=self._input_context)
 
@@ -2373,7 +2377,7 @@ class ControlPanel(QWidget):
             self._manual_hold_status.setText(tr(
                 "舞蹈已结束，但连接或校准暂不可用，未自动恢复保持。"))
             return
-        self._start_manual_formation(layout=pending["layout"])
+        self._start_manual_formation(layout=pending["layout"], prompt_local=False)
         self._manual_hold_status.setText(tr(
             "舞蹈结束，正在自动恢复保持并返回原队形…"))
 
@@ -2487,7 +2491,17 @@ class ControlPanel(QWidget):
                 or abs(math.remainder(current[rid].yaw_deg - slot.yaw_deg, 360)) > 3.
                 for rid, slot in slots.items()):
             return cancel(stale)
-        if not self._start_manual_formation(layout=dialog.layout, straighten=dialog.mode == "straighten"):
+        options = {}
+        if dialog.mode == "layout" and len(ids) == 2:
+            follower = next(rid for rid in ids if rid != reference_id)
+            approved = getattr(dialog, "column_start", None)
+            if isinstance(approved, FormationSlot):
+                if (approved != slots[follower] or not plan_column_transition(
+                        current[follower], dialog.layout[follower])):
+                    return cancel(stale)
+                options["column_start"] = approved
+        if not self._start_manual_formation(layout=dialog.layout, straighten=dialog.mode == "straighten",
+                                            **options):
             cancel(self._manual_hold_status.text())
 
     def _auto_straighten(self):
@@ -2527,7 +2541,38 @@ class ControlPanel(QWidget):
         else:
             self._queue_formation_after_calibration("straighten")
 
-    def _start_manual_formation(self, *, layout=None, straighten=False) -> bool:
+    def _confirm_local_adjustment(self, request):
+        from formation_dialog import LocalAdjustmentDialog
+
+        def current():
+            hold = self._mgr._manual_hold_state
+            return (not request.decision.done() and self.isEnabled() and self._manual_hold_check.isChecked()
+                    and tuple(self._robot_ids) == request.robot_ids and hold is not None
+                    and hold.get("pending_local_adjustment") is request)
+
+        if not current():
+            request.decision.cancel()
+            return
+        dialog = LocalAdjustmentDialog(request, self._formation_names(), self)
+        timer = QTimer(dialog)
+        timer.setInterval(100)
+        timer.timeout.connect(lambda: None if current() else dialog.reject())
+
+        def finished(result):
+            timer.stop()
+            accepted = result == QDialog.DialogCode.Accepted and current()
+            try:
+                request.decision.set_result(accepted)
+            except InvalidStateError:
+                pass  # A stop, stale pose or timeout already revoked the request.
+            dialog.deleteLater()
+
+        dialog.finished.connect(finished)
+        timer.start()
+        dialog.open()
+
+    def _start_manual_formation(self, *, layout=None, straighten=False, column_start=None,
+                                prompt_local=True) -> bool:
         if not self.isEnabled():
             return False
         self.manual_control_requested.emit()
@@ -2549,14 +2594,22 @@ class ControlPanel(QWidget):
             self._manual_hold_status.setText(tr("请先校准当前选中的所有 Go2"))
             return False
         self._stop_manual_hold_movement(stop_joystick=True)
+        # A released key may still own valid hold tickets. Its neutral input
+        # must not brake the new formation at every 100 ms joystick tick.
+        self._input_context = None
         was_checked = self._manual_hold_check.isChecked()
         if not was_checked:
             with QSignalBlocker(self._manual_hold_check):
                 self._manual_hold_check.setChecked(True)
         try:
+            options = {"column_start": column_start} if column_start is not None else {}
+            if (prompt_local and column_start is None and len(self._robot_ids) == 2
+                    and any(self._mgr.avoidance_state(rid).local_confirmation_possible
+                            for rid in self._robot_ids)):
+                options["prompt_local"] = True
             self._manual_hold_future = self._mgr.start_manual_formation(
                 self._robot_ids, layout=layout, straighten=straighten,
-                disable_avoidance=False)
+                disable_avoidance=False, **options)
         except Exception as exc:
             logger.exception(
                 "主界面队形请求提交失败 mode=%s devices=%s",
@@ -2564,13 +2617,13 @@ class ControlPanel(QWidget):
             if not was_checked:
                 with QSignalBlocker(self._manual_hold_check):
                     self._manual_hold_check.setChecked(False)
-            self._manual_hold_status.setText(tr("自动摆正未开始：{error}", error=str(exc)))
+            self._manual_hold_status.setText(tr("队形调整未开始。{error}", error=str(exc)))
             return False
         logger.info(
             "主界面队形请求已提交 mode=%s devices=%s future=%r",
             "straighten" if straighten else "layout", self._robot_ids,
             self._manual_hold_future)
-        self._manual_hold_status.setText(tr("正在准备自动摆正…"))
+        self._manual_hold_status.setText(tr("正在准备队形调整…"))
         self._update_manual_hold_controls()
         return True
 
@@ -2652,21 +2705,39 @@ class ControlPanel(QWidget):
             return
         if self._input_context is None and any((lx, ly, rx, ry)):
             self._begin_manual_gesture()
+        was_active = any((self._lx, self._ly, self._rx))
+        active = any((lx, ly, rx))
         self._lx, self._ly, self._rx, self._ry = lx, ly, rx, ry
-        if (self._manual_hold_check.isChecked() and self._manual_hold_future is None
-                and not any((lx, ly, rx))):
+        if was_active and not active and self._manual_hold_check.isChecked() and self._manual_hold_future is None:
             self._mgr.update_manual_relative_position_input(self._robot_ids, 0.0, 0.0, 0.0,
                                                             context=self._input_context)
         if lx != 0.0 or ly != 0.0 or rx != 0.0 or ry != 0.0:
             self._zero_send_count = 0
             if self._precision_robot_id in self._robot_ids:
                 self._cancel_precision_move()
+        if (active != was_active and not self._manual_hold_check.isChecked()
+                and self._input_context and self.isEnabled()):
+            # Send both edges now. The 100 ms timer only sustains the gesture
+            # and repeats neutral, so a quick tap cannot be missed entirely.
+            self._send_direct_joystick()
 
     def _begin_manual_gesture(self):
         self.manual_control_requested.emit()
+        future = self._manual_hold_future
+        self._gesture_ready_hold = future if future is not None and future.done() else None
         ids = [rid for rid in self._robot_ids if (robot := self._mgr.get_robot(rid))
                and robot.status == STATUS_CONNECTED]
         self._input_context = self._mgr.begin_manual_gesture(ids)
+        if self._input_context and not self._manual_hold_check.isChecked():
+            self._update_manual_hold_controls()
+        # A tap can start and end between joystick ticks. Revoke the previewed
+        # route on press, even if the controller only ever sees the release.
+        hold = self._mgr._manual_hold_state
+        if (self._input_context and self._manual_hold_check.isChecked()
+                and hold is not None and not hold.get("mcp_control")
+                and tuple(hold["robot_ids"]) == tuple(ids)
+                and (hold.get("formation_spec") is not None or self._hold_is_starting())):
+            self._mgr.cancel_manual_formation(ids)
 
     def _discard_stale_gesture(self):
         ctx = self._input_context
@@ -2707,9 +2778,13 @@ class ControlPanel(QWidget):
                     return
                 logger.info("主界面保持/队形启动任务完成 result=%r", result)
                 open_layout = self._layout_startup is self._manual_hold_future
+                fresh_press = self._gesture_ready_hold is self._manual_hold_future
                 self._manual_hold_future = self._layout_startup = None
-                # Require a fresh press after the initial telemetry handshake.
-                self._stop_manual_hold_movement()
+                self._gesture_ready_hold = None
+                # A real press after the handshake can beat this timer tick.
+                # Never carry an earlier, held-down key through startup.
+                if open_layout or not fresh_press:
+                    self._stop_manual_hold_movement()
                 if open_layout:
                     self._edit_current_formation(temporary=True)
                     return
@@ -2718,6 +2793,9 @@ class ControlPanel(QWidget):
                     self._robot_ids, self._lx, self._ly, self._rx, context=self._input_context)
             return
 
+        self._send_direct_joystick()
+
+    def _send_direct_joystick(self):
         if not self._robot_ids:
             if self._precision_future is None:
                 self._joystick_timer.stop()

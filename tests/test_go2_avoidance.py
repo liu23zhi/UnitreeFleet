@@ -60,6 +60,46 @@ class AvoidanceTests(unittest.IsolatedAsyncioTestCase):
         state = await self.session(wire, timeout=.03).configure(True)
         self.assertEqual((state.status, state.actual), ("error", None))
         self.assertIn("timeout", state.detail.lower())
+        self.assertTrue(state.local_confirmation_possible)
+        self.assertFalse(state.verified_on)
+
+    async def test_set_timeout_queries_actual_state_once_without_a_second_write(self):
+        for response, status, actual, possible in (
+                (ack(data={"enable": False}), "verified", False, True),
+                (ack(data={"enable": True}), "mismatch", True, False),
+                (ack(99), "error", None, False),
+                (asyncio.TimeoutError(), "error", None, True)):
+            with self.subTest(status=status, actual=actual, possible=possible):
+                wire = AsyncMock(side_effect=[asyncio.TimeoutError(), response])
+                state = await self.session(wire).configure(False)
+                self.assertEqual([c.args[1] for c in wire.await_args_list], [
+                    {"api_id": 1001, "parameter": {"enable": False}}, {"api_id": 1002}])
+                self.assertEqual((state.status, state.actual), (status, actual))
+                self.assertEqual(state.local_confirmation_possible, possible)
+                self.assertFalse(state.verified_on)
+
+    async def test_superseded_set_timeout_cannot_read_for_a_new_request(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def wire(topic, options):
+            calls.append(options["api_id"])
+            if len(calls) == 1:
+                started.set()
+                await release.wait()
+                raise asyncio.TimeoutError()
+            return ack(data={"enable": True})
+
+        s = self.session(wire)
+        first = asyncio.create_task(s.configure(False))
+        await started.wait()
+        second = asyncio.create_task(s.configure(True))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, second)
+        self.assertEqual(calls, [1001, 1001, 1002])
+        self.assertTrue(s.state.verified_on)
+        self.assertFalse(s.state.local_confirmation_possible)
 
     async def test_disconnection_while_set_or_get_waits_ignores_late_success(self):
         for pending_api in (1001, 1002):

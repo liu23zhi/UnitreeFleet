@@ -10,12 +10,15 @@ from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
 
 with patch("logging.handlers.RotatingFileHandler",
            return_value=__import__("logging").NullHandler()):
-    from backend import ROBOT_TYPE_GO2, RTC_TOPIC, STATUS_CONNECTED, RobotInfo, RobotManager
+    from backend import (
+        ROBOT_TYPE_GO2, RTC_TOPIC, STATUS_CONNECTED, LocalAdjustmentRequest, RobotInfo, RobotManager,
+    )
     from main_window import ControlPanel, LogPanel
 
 from test_relative_position_backend import _FakeRobot
 from formation_layout import FormationSlot
-from formation_dialog import FormationLayoutDialog
+from formation_dialog import FormationLayoutDialog, LocalAdjustmentDialog
+from go2_avoidance import AvoidanceState
 
 
 class ManualHoldUiTests(unittest.TestCase):
@@ -75,6 +78,33 @@ class ManualHoldUiTests(unittest.TestCase):
             self.panel.on_selection_changed([])
         send.assert_called_once_with(self.ids, 0.0, 0.0, 0.0, 0.0, context=context)
         self.assertEqual(self.panel._ly, 0.0)
+
+    def test_direct_short_tap_sends_press_and_release_before_the_next_timer(self):
+        movement = self.panel.get_active_panel()
+        with patch.object(self.manager, "send_joystick") as send:
+            movement.key_press("forward")
+            movement._emit_values()  # a repeat does not start a new gesture
+            movement.key_release("forward")
+            self.assertEqual([call.args[2] for call in send.call_args_list], [.6, 0.])
+            self.assertIs(send.call_args_list[0].kwargs["context"], send.call_args_list[1].kwargs["context"])
+            self.panel._tick_joystick()
+            self.assertEqual(send.call_args.args[2], 0.)
+
+    def test_only_a_fresh_press_after_handshake_can_cross_first_hold_timer(self):
+        self._checked_hold()
+        movement = self.panel.get_active_panel()
+        with patch.object(self.manager, "update_manual_relative_position_input") as update:
+            for ready in (False, True):
+                update.reset_mock()
+                startup = self.panel._manual_hold_future = Future()
+                if ready:
+                    startup.set_result("manual")
+                movement.key_press("forward")
+                if not ready:
+                    startup.set_result("manual")
+                self.panel._tick_joystick()
+                self.assertEqual(any(c.args[2] > 0 for c in update.call_args_list), ready)
+                movement.key_release("forward")
 
     def test_held_key_timer_cannot_reauthorize_after_reconnect(self):
         movement = self.panel.get_active_panel()
@@ -227,6 +257,96 @@ class ManualHoldUiTests(unittest.TestCase):
             self.panel._open_formation_layout_dialog()
             move.assert_called_once_with(self.ids, layout=layout, straighten=False,
                                          disable_avoidance=False)
+
+    def test_column_preview_is_forwarded_only_for_a_still_eligible_pair(self):
+        hold = self._checked_hold()
+        start = FormationSlot(.0644, -.6682, 1.735)
+        current = {"reference": FormationSlot(0., 0., 0.), "follower": start}
+        layout = dict(current, follower=FormationSlot(.80, 0., 0.))
+        with (patch.object(self.manager, "_manual_hold_state", hold),
+              patch.object(self.manager, "manual_relative_slots") as slots,
+              patch.object(self.manager, "start_manual_formation", return_value=Future()) as move,
+              patch("main_window.FormationLayoutDialog") as dialog):
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.mode = "layout"
+            dialog.return_value.layout = layout
+            # Both readings are within the general 3° freshness check, but
+            # the new heading is outside the 15° close-row envelope.
+            near_limit = FormationSlot(.06, -.67, 14.)
+            dialog.return_value.column_start = near_limit
+            slots.side_effect = [dict(current, follower=near_limit),
+                                 dict(current, follower=FormationSlot(.06, -.67, 16.))]
+            self.panel._open_formation_layout_dialog()
+            move.assert_not_called()
+            dialog.return_value.column_start = start
+            slots.side_effect = [current, current]
+            self.panel._open_formation_layout_dialog()
+            move.assert_called_once_with(self.ids, layout=layout, straighten=False,
+                                         disable_avoidance=False, column_start=start)
+
+    def test_released_stick_does_not_keep_braking_a_new_formation(self):
+        hold = self._checked_hold()
+        movement = self.panel.get_active_panel()
+        ready = Future()
+        ready.set_result("manual")
+        with (patch.object(self.manager, "_manual_hold_state", hold),
+              patch.object(self.manager, "update_manual_relative_position_input") as send,
+              patch.object(self.manager, "start_manual_formation", return_value=ready)):
+            movement.key_press("forward")
+            movement.key_release("forward")
+            self.assertTrue(send.called)
+            self.assertTrue(self.panel._start_manual_formation(straighten=True))
+            send.reset_mock()
+            for _ in range(3):
+                self.panel._tick_joystick()
+            movement.key_release("forward")  # late physical key-up after release_all()
+            send.assert_not_called()
+
+    def test_short_manual_tap_revokes_formation_before_the_joystick_timer(self):
+        hold = self._checked_hold()
+        hold["formation_spec"] = {"mode": "layout", "column_start": FormationSlot(0., .67, 0.)}
+        movement = self.panel.get_active_panel()
+        with (patch.object(self.manager, "_manual_hold_state", hold),
+              patch.object(self.manager, "cancel_manual_formation") as cancel,
+              patch.object(self.manager, "update_manual_relative_position_input")):
+            movement.key_press("forward")
+            movement.key_release("forward")
+            cancel.assert_called_once_with(self.ids)
+
+    def test_confirmation_applies_only_to_the_same_hold_and_request(self):
+        hold = self._checked_hold()
+        readings = (AvoidanceState(False, False, "verified"),
+                    AvoidanceState(False, None, "error", timed_out=True))
+        with patch.object(self.manager, "_manual_hold_state", hold):
+            for accept, replace in ((False, False), (True, True), (True, False)):
+                request = LocalAdjustmentRequest(tuple(self.ids), "reference", FormationSlot(0., -.77, 6.),
+                                                 FormationSlot(0., -.77, 0.), True, readings)
+                hold["pending_local_adjustment"] = request
+                self.manager.local_adjustment_requested.emit(request)
+                self.app.processEvents()
+                dialog = self.app.activeModalWidget()
+                self.assertIsInstance(dialog, LocalAdjustmentDialog)
+                self.assertFalse(request.decision.done())
+                if replace:
+                    hold.pop("pending_local_adjustment")
+                (dialog._confirm_btn if accept else dialog._cancel_btn).click()
+                self.assertIs(request.decision.result(1), accept and not replace)
+                self.app.processEvents()
+
+    def test_only_local_explicit_adjustments_can_open_a_confirmation(self):
+        hold = self._checked_hold()
+        readings = {"reference": AvoidanceState(False, False, "verified"),
+                    "follower": AvoidanceState(False, None, "error", timed_out=True)}
+        with (patch.object(self.manager, "_manual_hold_state", hold),
+              patch.object(self.manager, "avoidance_state", side_effect=readings.__getitem__),
+              patch.object(self.manager, "start_manual_formation", return_value=Future()) as start):
+            self.assertTrue(self.panel._start_manual_formation(straighten=True))
+            self.assertTrue(start.call_args.kwargs["prompt_local"])
+            start.return_value.set_result("manual")
+            self.assertTrue(self.panel._start_manual_formation(layout={}, column_start=FormationSlot(0., .67, 0.)))
+            self.assertNotIn("prompt_local", start.call_args.kwargs)
+            self.assertTrue(self.panel._start_manual_formation(layout={}, prompt_local=False))
+            self.assertNotIn("prompt_local", start.call_args.kwargs)
 
     def test_editor_losing_hold_does_not_start_or_cancel_the_new_session(self):
         hold = self._checked_hold()
