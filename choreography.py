@@ -2436,10 +2436,20 @@ class ChoreoPlayerDialog(QDialog):
         # The manager already stopped the still-owned group. Never send a late
         # zero, mode reset, cancel or G1 Damp to its replacement controller.
         self._playback_lease = None
+        self._finish_interruption(lease, reason)
+
+    def interrupt_for_emergency(self):
+        """Stop the timeline after the main window has issued the fleet emergency stop."""
+        lease = self._playback_lease
+        self._release_lease()  # neutralize any still-owned G1 without engaging Damp
+        self._finish_interruption(lease or {}, tr("紧急停止"))
+
+    def _finish_interruption(self, lease, reason):
         self._playing = False
         self._timer.stop()
         self._relative_position_timer.stop()
         self._audio_requests.clear()
+        self._delayed_audio.clear()
         self._relative_hold_future = self._relative_hold_id = None
         self._active_moves.clear()
         for state in self._track_playback:
@@ -2465,7 +2475,7 @@ class ChoreoPlayerDialog(QDialog):
         return False
 
     def play_once(self) -> bool:
-        """Start a validated, synchronous-preflight script with local stop controls."""
+        """Start a validated script without a modal event loop."""
         if not self._compat_ok or not self._script.has_any_steps():
             return False
         self._play_btn.hide()

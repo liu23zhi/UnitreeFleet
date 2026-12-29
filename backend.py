@@ -639,6 +639,7 @@ class RobotInfo:
         self.aes_128_key = aes_128_key
         self.status     = STATUS_DISCONNECTED
         self.battery: Optional[int] = None
+        self._battery_session = None
         self.error_msg  = ""
         self.conn: Optional[UnitreeWebRTCConnection] = None
         self._avoidance_session: AvoidanceSession | None = None
@@ -878,7 +879,7 @@ class RobotManager(QObject):
             if pending:
                 logger.warning("关闭前停止流程超时，请现场确认设备状态")
         for robot in tuple(self._robots.values()):
-            self._drop_avoidance_session(robot)
+            self._drop_connection_monitors(robot)
         for task in tuple(self._avoidance_tasks):
             task.cancel()
         await asyncio.gather(*(self._cancel_lidar_capture_request(rid)
@@ -1002,6 +1003,12 @@ class RobotManager(QObject):
                     "主界面队形避障切换未生效 robot=%s requested=%s actual=%s status=%s detail=%s",
                     rid, enabled, state.actual, state.status, state.detail)
         return matched
+
+    def _drop_connection_monitors(self, robot: RobotInfo):
+        with self._lock:
+            robot._battery_session = None
+            robot.battery = None
+        self._drop_avoidance_session(robot)
 
     def _drop_avoidance_session(self, robot: RobotInfo):
         session = robot._avoidance_session
@@ -1207,7 +1214,7 @@ class RobotManager(QObject):
         if aes_128_key is not None:
             robot.aes_128_key = aes_128_key
         if address_changed:
-            self._drop_avoidance_session(robot)
+            self._drop_connection_monitors(robot)
             robot.ip = ip
             self._connection_gen[robot_id] = self._connection_gen.get(robot_id, 0) + 1
             self._watchdog_gen[robot_id] = self._watchdog_gen.get(robot_id, 0) + 1
@@ -1234,7 +1241,7 @@ class RobotManager(QObject):
             robot = self._robots.pop(robot_id, None)
         if robot:
             logger.info("删除机器人：%s (robot_id=%s)", robot.name, robot_id)
-            self._drop_avoidance_session(robot)
+            self._drop_connection_monitors(robot)
             # 使旧看门狗失效
             self._watchdog_gen.pop(robot_id, None)
             self._connection_gen.pop(robot_id, None)
@@ -1280,7 +1287,7 @@ class RobotManager(QObject):
             connection_gen = self._connection_gen.get(robot_id, 0) + 1
             self._connection_gen[robot_id] = connection_gen
             robot.status = STATUS_RECONNECTING
-            self._drop_avoidance_session(robot)
+            self._drop_connection_monitors(robot)
             self.robot_status_changed.emit(robot_id, STATUS_RECONNECTING, "")
             self._submit(self._attempt_reconnect(robot_id, max_attempts=5, connection_gen=connection_gen))
 
@@ -3925,75 +3932,54 @@ class RobotManager(QObject):
         if robot:
             robot.status    = STATUS_ERROR
             robot.error_msg = msg
-            self._drop_avoidance_session(robot)
+            self._drop_connection_monitors(robot)
         self.robot_status_changed.emit(robot_id, STATUS_ERROR, msg)
         if (robot_id in self._lidar_sessions or robot_id in self._lidar_starting
                 or robot_id in self._lidar_stopping):
             asyncio.ensure_future(self._stop_robot_sensor_sessions_async(robot_id))
 
     async def _setup_go2_monitoring(self, robot_id: str):
-        robot = self._robots.get(robot_id)
-        if not robot or not robot.conn:
-            return
-
-        def _on_low_state(message):
-            try:
-                data = message.get("data", {})
-                bms  = data.get("bms_state", {})
-                soc  = bms.get("soc")
-                if soc is not None:
-                    # 修复P2：处理不同格式的电池值（int/float/str）
-                    if isinstance(soc, (int, float)):
-                        robot.battery = int(soc)
-                    elif isinstance(soc, str) and soc.isdigit():
-                        robot.battery = int(soc)
-                    else:
-                        logger.warning("[%s] 未知电池格式: %s (type=%s)",
-                                      robot.name, soc, type(soc))
-                        return
-                    self.robot_battery_updated.emit(robot_id, robot.battery)
-                    logger.debug("[%s] 电量=%d%%", robot.name, robot.battery)
-            except Exception as e:
-                logger.debug("LOW_STATE 解析错误：%s", e)
-
-        try:
-            robot.conn.datachannel.pub_sub.subscribe(
-                RTC_TOPIC["LOW_STATE"], _on_low_state)
-            logger.info("[%s] 已订阅 LOW_STATE", robot.name)
-        except Exception as e:
-            logger.warning("[%s] 订阅 LOW_STATE 失败: %s", robot.name, e)
+        self._subscribe_battery(robot_id, RTC_TOPIC["LOW_STATE"], "bms_state", "soc")
 
     async def _setup_g1_monitoring(self, robot_id: str):
-        """G1 电量监控：订阅 rt/lf/bmsstate，data.soc 直接就是百分比（不像 Go2 还要再
-        解一层 bms_state）。抓包实测 soc=60 对应 60%。"""
-        robot = self._robots.get(robot_id)
-        if not robot or not robot.conn:
-            return
+        # G1 reports a percentage directly at data.soc.
+        self._subscribe_battery(robot_id, RTC_TOPIC.get("LF_BMS_STATE", "rt/lf/bmsstate"), "soc")
 
-        def _on_bms_state(message):
-            try:
-                data = message.get("data", {})
-                soc  = data.get("soc")
-                if soc is not None:
-                    if isinstance(soc, (int, float)):
-                        robot.battery = int(soc)
-                    elif isinstance(soc, str) and soc.isdigit():
-                        robot.battery = int(soc)
-                    else:
-                        logger.warning("[%s] 未知电池格式: %s (type=%s)",
-                                      robot.name, soc, type(soc))
-                        return
-                    self.robot_battery_updated.emit(robot_id, robot.battery)
-                    logger.debug("[%s] 电量=%d%%", robot.name, robot.battery)
-            except Exception as e:
-                logger.debug("BMS_STATE 解析错误：%s", e)
+    def _subscribe_battery(self, robot_id: str, topic: str, *path: str):
+        with self._lock:
+            robot = self._robots.get(robot_id)
+            if not robot or robot.status != STATUS_CONNECTED or robot.conn is None:
+                return
+            conn = robot.conn
+            # The SDK can reuse conn on reconnect. Old callbacks must not
+            # repopulate the new session's battery, even on the same object.
+            session = robot._battery_session = object()
+            robot.battery = None
 
-        topic = RTC_TOPIC.get("LF_BMS_STATE", "rt/lf/bmsstate")
+        def on_battery(message):
+            soc = get_nested_field(message, "data", *path)
+            if isinstance(soc, str):
+                soc = soc.strip()
+                if not soc.isascii() or not soc.isdecimal() or len(soc) > 3:
+                    return
+                soc = int(soc)
+            if type(soc) not in (int, float) or not 0 <= soc <= 100:
+                return
+            pct = int(soc)
+            with self._lock:
+                if (self._robots.get(robot_id) is not robot or robot.conn is not conn
+                        or robot.status != STATUS_CONNECTED or robot._battery_session is not session
+                        or robot.battery == pct):
+                    return
+                robot.battery = pct
+            self.robot_battery_updated.emit(robot_id, pct)
+            logger.debug("[%s] 电量=%d%%", robot.name, pct)
+
         try:
-            robot.conn.datachannel.pub_sub.subscribe(topic, _on_bms_state)
-            logger.info("[%s] 已订阅 G1 bmsstate", robot.name)
-        except Exception as e:
-            logger.warning("[%s] 订阅 bmsstate 失败: %s", robot.name, e)
+            conn.datachannel.pub_sub.subscribe(topic, on_battery)
+            logger.info("[%s] 已订阅电量 %s", robot.name, topic)
+        except Exception as exc:
+            logger.warning("[%s] 订阅电量 %s 失败: %s", robot.name, topic, exc)
 
     async def _connection_watchdog(self, robot_id: str, gen: int):
         await asyncio.sleep(5)
@@ -4016,7 +4002,7 @@ class RobotManager(QObject):
                         self._log(f"⚠️ [{robot.name}] {msg}，启动自动重连…", "warning")
                         robot.status    = STATUS_RECONNECTING
                         robot.error_msg = msg
-                        self._drop_avoidance_session(robot)
+                        self._drop_connection_monitors(robot)
                         self.robot_status_changed.emit(
                             robot_id, STATUS_RECONNECTING, msg)
                         await self._attempt_reconnect(robot_id)
@@ -4039,7 +4025,7 @@ class RobotManager(QObject):
 
         if not current():
             return
-        self._drop_avoidance_session(robot)
+        self._drop_connection_monitors(robot)
         await self._stop_robot_sensor_sessions_async(robot_id)
         await self._cancel_precision_move_async(robot_id)
 

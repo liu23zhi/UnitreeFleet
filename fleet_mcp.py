@@ -94,7 +94,7 @@ def error(rid, code, message):
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
 
-def rpc(packet, dispatch):
+def rpc(packet, dispatch, *, on_initialize=None):
     """Stateless MCP: no server-initiated requests, resources, streams or sessions."""
     if not isinstance(packet, dict) or packet.get("jsonrpc") != "2.0":
         return error(None, -32600, "Invalid request")
@@ -110,6 +110,19 @@ def rpc(packet, dispatch):
         return error(rid, -32602, "Invalid params")
     if method == "initialize":
         version = params.get("protocolVersion")
+        info = params.get("clientInfo")
+        if (not isinstance(version, str) or not version.strip()
+                or not isinstance(params.get("capabilities"), dict)
+                or not isinstance(info, dict)
+                or not all(isinstance(info.get(k), str) and info[k].strip() for k in ("name", "version"))):
+            return error(rid, -32602, "Invalid initialize params")
+        # Advertising our newest version to an incompatible client does not
+        # transfer control. Only a supported handshake can enter remote mode.
+        if on_initialize is not None and version in VERSIONS:
+            try:
+                on_initialize(params)
+            except ToolError as exc:
+                return error(rid, -32000, str(exc))
         result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
                   "capabilities": {"tools": {"listChanged": False}},
                   "serverInfo": {"name": "unitree-fleet", "version": "1.1.0"},
@@ -136,38 +149,77 @@ def rpc(packet, dispatch):
     return {"jsonrpc": "2.0", "id": rid, "result": result}
 
 
-def local_call(name, args):
+_initialized_listener = None
+
+
+def _local_request(method, params):
     """Rediscover on each call so the app may restart without restarting Codex."""
+    global _initialized_listener
     try:
         config = json.loads((DIRECTORY / "mcp-local.json").read_text("utf-8"))
+    except FileNotFoundError:
+        if method == "initialize":
+            return  # stdio can start before the desktop app.
+        raise ToolError(OFFLINE) from None
     except (OSError, ValueError):
         raise ToolError(OFFLINE) from None
+    # The stdio client may have initialized before the desktop was running.
+    # Negotiate each new listener first, even if it reused the previous port.
+    try:
+        if method == "tools/call" and config.get("listener") != _initialized_listener:
+            _post_local(config, "initialize", {
+                "protocolVersion": VERSIONS[0], "capabilities": {},
+                "clientInfo": {"name": "unitree-fleet-stdio", "version": "1.1.0"}})
+            _initialized_listener = config.get("listener")
+        result = _post_local(config, method, params)
+    except ConnectionRefusedError:
+        if method == "initialize":
+            return  # Stale discovery file after an unclean shutdown.
+        raise ToolError(OFFLINE) from None
+    except (OSError, http.client.HTTPException, KeyError, ValueError):
+        raise ToolError("应用未响应。请检查 MCP 和设备状态，勿盲目重发运动指令。") from None
+    if method == "initialize":
+        _initialized_listener = config.get("listener")
+    return result
+
+
+def _post_local(config, method, params):
     conn = http.client.HTTPConnection("127.0.0.1", config["port"], timeout=3)
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if config["token"]:
         headers["Authorization"] = "Bearer " + config["token"]
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": name, "arguments": args}}
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     try:
         conn.request("POST", "/mcp", json.dumps(body, ensure_ascii=False).encode("utf-8"), headers)
         response = conn.getresponse()
         if response.status != 200:
             raise ToolError(OFFLINE)
-        reply = json.loads(response.read())["result"]
+        packet = json.loads(response.read())
+        if "error" in packet:
+            raise ToolError(packet["error"]["message"])
+        reply = packet["result"]
+        if method == "initialize":
+            return
         text = reply["content"][0]["text"]
         if reply["isError"]:
             raise ToolError(text)
         return json.loads(text)
-    except (OSError, http.client.HTTPException, KeyError, ValueError):
-        raise ToolError("应用未响应。请检查 MCP 和设备状态，勿盲目重发运动指令。") from None
     finally:
         conn.close()
+
+
+def local_call(name, args):
+    return _local_request("tools/call", {"name": name, "arguments": args})
+
+
+def local_initialize(params):
+    _local_request("initialize", params)
 
 
 if __name__ == "__main__":
     for line in sys.stdin.buffer:
         try:
-            answer = rpc(json.loads(line), local_call)
+            answer = rpc(json.loads(line), local_call, on_initialize=local_initialize)
         except (ValueError, RecursionError):
             answer = error(None, -32700, "Parse error")
         except Exception:

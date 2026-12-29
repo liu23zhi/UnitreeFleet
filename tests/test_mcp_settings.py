@@ -1,6 +1,5 @@
 """MCP preferences and listener lifecycle. All sockets bind to loopback only."""
 import http.client
-import ipaddress
 import json
 import os
 import tempfile
@@ -9,14 +8,20 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtNetwork import QHostAddress, QNetworkAddressEntry, QNetworkInterface
-from PyQt6.QtWidgets import QApplication, QLineEdit
+from PyQt6.QtNetwork import QHostAddress, QNetworkInterface
+from PyQt6.QtWidgets import QApplication, QCheckBox, QComboBox, QLineEdit, QPushButton
 
 from fleet_mcp import ToolError
-from mcp_bridge import LocalBridge, _Server, valid_lan
-from mcp_settings import MCPSettingsDialog, lan_interfaces
+from mcp_bridge import LocalBridge, _Server
+from mcp_settings import MCPSettingsDialog
 
-LAN = ipaddress.ip_interface("192.168.12.9/24")
+
+def loopback_server(host, port, token, dispatch):
+    # Keep the test isolated while simulating a wildcard server_address.
+    # The accepted connection still has its real 127.0.0.1 destination.
+    server = _Server("127.0.0.1", port, token, dispatch)
+    server.server_address = host, server.server_port
+    return server
 
 
 class SettingsTests(unittest.TestCase):
@@ -32,16 +37,15 @@ class SettingsTests(unittest.TestCase):
         self.addCleanup(self.bridge.stop)
 
     def dialog(self):
-        with patch("mcp_settings.lan_interfaces", return_value=[("Wi-Fi", LAN)]):
-            dialog = MCPSettingsDialog(self.bridge, Mock(side_effect=self.bridge.stop))
+        dialog = MCPSettingsDialog(self.bridge, Mock(side_effect=self.bridge.stop))
         self.addCleanup(dialog.close)
         return dialog
 
-    def ping(self, token=None):
+    def ping(self, token=None, **extra_headers):
         address = self.bridge.urls[0].split("/")[2]
         connection = http.client.HTTPConnection(address, timeout=3)
         try:
-            headers = {"Content-Type": "application/json"}
+            headers = {"Content-Type": "application/json", **extra_headers}
             if token:
                 headers["Authorization"] = f"Bearer {token}"
             connection.request("POST", "/mcp", '{"jsonrpc":"2.0","method":"ping","id":1}', headers)
@@ -51,34 +55,63 @@ class SettingsTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_enumerate_only_active_private_subnets(self):
-        for bad in ("127.0.0.1/8", "0.0.0.0/0", "::1", "10.1.2.3/7", "10.1.2.3/32"):
-            self.assertFalse(valid_lan(ipaddress.ip_interface(bad)))
+    def test_wildcard_uses_one_port_and_actual_destination_for_host(self):
+        with patch("mcp_bridge._Server", side_effect=loopback_server) as listen:
+            self.bridge.start(lan=True)
+        self.assertEqual(listen.call_count, 1)
+        self.assertEqual(listen.call_args.args[:2], ("0.0.0.0", 0))
+        host, port = self.bridge.bind_address
+        self.assertEqual(host, "0.0.0.0")
+        self.assertGreater(port, 0)
+        self.assertEqual(self.ping(), 401)
+        self.assertEqual(self.ping(self.bridge.token), 200)
+        for wrong in ("0.0.0.0", "192.168.12.9", "example.org"):
+            self.assertEqual(self.ping(self.bridge.token, Host=f"{wrong}:{port}"), 403)
+        self.assertEqual(self.ping(self.bridge.token, Origin="https://example.org"), 403)
+        self.assertTrue(self.bridge._server.verify_request(Mock(), ("10.10.1.2", 5555)))
 
-        def card(active):
-            mock = Mock()
-            flags = QNetworkInterface.InterfaceFlag
-            mock.flags.return_value = flags.IsUp | flags.IsRunning if active else flags.IsUp
-            mock.humanReadableName.return_value = "adapter"
-            entries = []
-            for address, prefix in (("192.168.12.9", 24), ("2001:db8::1", 64),
-                                    ("203.0.113.42", 24), ("169.254.1.2", 16)):
-                entry = QNetworkAddressEntry()
-                entry.setIp(QHostAddress(address))
-                entry.setPrefixLength(prefix)
-                entries.append(entry)
-            mock.addressEntries.return_value = entries
-            return mock
+    def test_no_interface_needed_and_refresh_preserves_current_service(self):
+        dialog = self.dialog()
+        self.assertIsInstance(dialog._network, QCheckBox)
+        self.assertFalse(dialog.findChildren(QComboBox))
+        dialog._network.setChecked(True)
+        with (patch.object(QNetworkInterface, "allAddresses", return_value=[]) as addresses,
+              patch("mcp_bridge._Server", side_effect=loopback_server)):
+            dialog._apply.click()
+            host, port = self.bridge.bind_address
+            self.assertIn(f"0.0.0.0:{port}", dialog._status.text())
+            self.assertEqual(self.bridge.urls, [f"http://127.0.0.1:{port}/mcp"])
+            addresses.return_value = [QHostAddress(ip) for ip in (
+                "127.0.0.1", "0.0.0.0", "::1", "192.168.12.9", "10.4.0.9", "10.4.0.9")]
+            dialog._port.setValue(18900)
+            dialog._refresh.click()
+            self.assertEqual(dialog._port.value(), 18900)
+            self.assertEqual(self.bridge.bind_address, (host, port))
+            expected = [f"http://{ip}:{port}/mcp" for ip in ("127.0.0.1", "192.168.12.9", "10.4.0.9")]
+            self.assertEqual(self.bridge.urls, expected)
+            buttons = dialog._addresses.widget().findChildren(QPushButton)
+            self.assertEqual(len(buttons), len(expected))
+            for button, url in zip(buttons, expected):
+                self.assertIn(url, button.text())
+                with patch("mcp_settings.QApplication.clipboard") as clipboard, patch("mcp_settings.QToolTip.showText"):
+                    button.click()
+                    clipboard.return_value.setText.assert_called_once_with(url)
+            dialog._stop_callback.assert_not_called()
 
-        with patch.object(QNetworkInterface, "allInterfaces", return_value=[card(True), card(False)]):
-            self.assertEqual(list(lan_interfaces()), [("adapter", LAN)])
+    def test_old_settings_keep_lan_preference_without_saved_adapter(self):
+        path = self.directory / "mcp-settings.json"
+        for old, enabled in [(None, False), ("192.168.20.4/24", True)]:
+            path.write_text(json.dumps({"lan": old, "require_token": False, "port": 18901}))
+            self.assertEqual(self.bridge.saved_options(), (enabled, False, 18901))
+            self.assertEqual(self.dialog()._network.isChecked(), enabled)
+            self.assertFalse(self.bridge.is_listening())
 
     def test_update_replaces_token_and_control_is_session_only(self):
         dialog = self.dialog()
         self.assertFalse(self.bridge.is_listening())
         self.assertEqual(dialog._token.echoMode(), QLineEdit.EchoMode.Password)
         self.assertTrue(dialog._auth.isChecked())
-        self.assertIsNone(dialog._network.currentData())
+        self.assertFalse(dialog._network.isChecked())
         self.assertFalse(dialog._control.isChecked())
         dialog._control.setChecked(True)
         dialog._apply.click()
@@ -98,37 +131,31 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse((self.directory / "mcp-local.json").exists())
         self.assertEqual((self.directory / "mcp-token").read_text(), new)
         self.assertEqual(json.loads((self.directory / "mcp-settings.json").read_text()),
-                         {"lan": None, "require_token": True, "port": 0})
+                         {"lan": False, "require_token": True, "port": 0})
         dialog._apply.click()
         self.assertFalse(self.bridge.allow_control)
         self.assertEqual(self.ping(new), 200)
 
     def test_lan_and_token_preferences_survive_reopening(self):
-        requested = []
-
-        def loopback(interface, port, token, dispatch):
-            requested.append(interface)
-            return _Server(ipaddress.ip_interface("127.0.0.1/32"), port, token, dispatch)
-
         dialog = self.dialog()
-        dialog._network.setCurrentIndex(1)
+        dialog._network.setChecked(True)
         dialog._auth.setChecked(False)
         self.assertFalse(dialog._token.isEnabled())
-        with patch("mcp_bridge._Server", side_effect=loopback):
+        with patch("mcp_bridge._Server", side_effect=loopback_server):
             dialog._apply.click()
-        self.assertEqual(requested, [ipaddress.ip_interface("127.0.0.1/32"), LAN])
-        self.assertEqual(len(self.bridge.urls), 2)
+        self.assertEqual(self.bridge.bind_address[0], "0.0.0.0")
         self.assertEqual(self.ping(), 200)
         self.assertFalse((self.directory / "mcp-token").exists())
         dialog._stop.click()
         again = self.dialog()
-        self.assertEqual(again._network.currentData(), LAN)
+        self.assertTrue(again._network.isChecked())
         self.assertFalse(again._auth.isChecked())
         self.assertFalse(self.bridge.is_listening())
-        again._network.setCurrentIndex(0)
+        again._network.setChecked(False)
         again._auth.setChecked(True)
         again._apply.click()
-        self.assertEqual(self.bridge.saved_options(), (None, True, 0))
+        self.assertEqual(self.bridge.bind_address[0], "127.0.0.1")
+        self.assertEqual(self.bridge.saved_options(), (False, True, 0))
         self.assertEqual(self.ping(), 401)
 
     def test_port_override_persists_and_refreshes_stdio_discovery(self):
@@ -140,7 +167,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.ping(self.bridge.token), 200)
         self.assertEqual(self.bridge.urls, [f"http://127.0.0.1:{port}/mcp"])
         dialog._stop.click()
-        self.assertEqual(LocalBridge(Mock(), directory=self.directory).saved_options(), (None, True, port))
+        self.assertEqual(LocalBridge(Mock(), directory=self.directory).saved_options(), (False, True, port))
 
     def test_invalid_token_does_not_stop_a_running_service(self):
         self.bridge.start()
@@ -157,7 +184,7 @@ class SettingsTests(unittest.TestCase):
         (self.directory / "mcp-settings.json").write_text(
             '{"lan":"0.0.0.0/0","require_token":false}')
         (self.directory / "mcp-token").write_bytes(b"invalid\xff")
-        self.assertEqual(self.bridge.saved_options(), (None, True, 0))
+        self.assertEqual(self.bridge.saved_options(), (False, True, 0))
         with self.assertRaises(ToolError):
             self.bridge.start()
         self.assertFalse(self.bridge.is_listening())
@@ -169,17 +196,12 @@ class SettingsTests(unittest.TestCase):
         previous = self.bridge.token
         self.bridge.stop()
 
-        def fail_lan(interface, port, token, dispatch):
-            if interface == LAN:
-                raise OSError("unavailable")
-            return _Server(interface, port, token, dispatch)
-
-        with patch("mcp_bridge._Server", side_effect=fail_lan), self.assertRaises(OSError):
-            self.bridge.start(lan=LAN, token="b" * 32, allow_control=True)
+        with patch("mcp_bridge._Server", side_effect=OSError("unavailable")), self.assertRaises(OSError):
+            self.bridge.start(lan=True, token="b" * 32, allow_control=True)
         self.assertFalse(self.bridge.is_listening())
         self.assertFalse(self.bridge.allow_control)
         self.assertEqual(self.bridge.urls, [])
-        self.assertEqual(self.bridge.saved_options(), (None, True, 0))
+        self.assertEqual(self.bridge.saved_options(), (False, True, 0))
         self.bridge.start()
         self.assertEqual(self.ping(previous), 200)
         with self.assertRaises(ToolError):

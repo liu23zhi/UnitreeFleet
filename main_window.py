@@ -22,15 +22,15 @@ from typing import Dict, List, Optional
 
 from PyQt6.QtCore import (Qt, QSize, QTimer, pyqtSignal, QPoint, QModelIndex,
                           QSignalBlocker, QItemSelectionModel)
-from PyQt6.QtGui import QColor, QPainter, QPixmap, QTextCursor
+from PyQt6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QDialog,
     QFileDialog, QFrame, QGridLayout, QGroupBox,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
     QRadioButton, QScrollArea,
     QSizePolicy, QSlider, QSplitter, QStackedWidget,
-    QTabWidget, QTextEdit, QToolButton, QVBoxLayout,
+    QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QToolButton, QVBoxLayout,
     QWidget, QComboBox,
 )
 
@@ -192,9 +192,53 @@ def _make_status_dot(status: str, size: int = 10) -> QPixmap:
     return px
 
 
+def _battery_display(pct):
+    if type(pct) is not int or not 0 <= pct <= 100:
+        return "—", "#9399b2"
+    return f"{pct}%", "#a6e3a1" if pct > 20 else "#f9e2af" if pct > 10 else "#f38ba8"
+
+
+def _battery_icon(pct, color):
+    # Draw at 2x for a legible outline even at 0% and on high-DPI displays.
+    icon = QPixmap(52, 24)
+    icon.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(icon)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    ink = QColor(color)
+    painter.setPen(QPen(ink, 2))
+    painter.drawRoundedRect(1, 1, 44, 22, 4, 4)
+    painter.fillRect(48, 7, 4, 10, ink)
+    if type(pct) is int and 0 < pct <= 100:
+        painter.fillRect(5, 5, max(1, round(36 * pct / 100)), 14, ink)
+    painter.end()
+    icon.setDevicePixelRatio(2)
+    return icon
+
+
 # ──────────────────────────────────────────────────────────
 # RobotListItemWidget
 # ──────────────────────────────────────────────────────────
+class _DeviceLabel(QLabel):
+    """Keep the full value on hover when a narrow list clips the name or address."""
+
+    def __init__(self, mode):
+        super().__init__()
+        self._mode = mode
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def set_value(self, text):
+        self.setToolTip(text)
+        self._fit()
+
+    def _fit(self):
+        self.setText(self.fontMetrics().elidedText(self.toolTip(), self._mode, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+
 class RobotListItemWidget(QWidget):
     reconnectRequested = pyqtSignal(str)   # robot_id
     selectionToggled = pyqtSignal(str, bool)
@@ -206,8 +250,9 @@ class RobotListItemWidget(QWidget):
 
     def _build(self, robot: RobotInfo):
         row = QHBoxLayout(self)
-        row.setContentsMargins(8, 4, 4, 4)
-        row.setSpacing(6)
+        row.setContentsMargins(6, 5, 6, 5)
+        row.setSpacing(5)
+        self.setStyleSheet("RobotListItemWidget, QLabel, QCheckBox {background:transparent;}")
 
         self._select_cb = QCheckBox()
         self._select_cb.setFixedWidth(18)
@@ -216,36 +261,47 @@ class RobotListItemWidget(QWidget):
             lambda checked: self.selectionToggled.emit(self._robot_id, checked))
         row.addWidget(self._select_cb)
 
-        icon_lbl = QLabel("🐕" if robot.is_go2 else "🤖")
-        icon_lbl.setFixedWidth(22)
+        icon_lbl = QLabel("Go2" if robot.is_go2 else "G1")
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setFixedSize(34, 24)
+        icon_lbl.setStyleSheet("background:#273349; color:#a4caff; border-radius:5px; font-size:11px;"
+                               if robot.is_go2 else
+                               "background:#372f4b; color:#d3baf7; border-radius:5px; font-size:11px;")
         row.addWidget(icon_lbl)
 
-        self._name_lbl = QLabel(robot.name)
-        self._name_lbl.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        row.addWidget(self._name_lbl)
-
-        addr = robot.ip or robot.sn or ""
-        self._addr_lbl = QLabel()
-        self._addr_lbl.setStyleSheet("color:#585b70; font-size:10px;")
-        self._addr_lbl.setFixedWidth(100)
-        row.addWidget(self._addr_lbl)
+        identity = QVBoxLayout()
+        identity.setSpacing(1)
+        self._name_lbl = _DeviceLabel(Qt.TextElideMode.ElideRight)
+        self._addr_lbl = _DeviceLabel(Qt.TextElideMode.ElideMiddle)
+        self._addr_lbl.setStyleSheet("color:#9399b2; font-size:11px;")
+        identity.addWidget(self._name_lbl)
+        identity.addWidget(self._addr_lbl)
+        row.addLayout(identity, 1)
         self.update_robot(robot)
 
-        self._bat_lbl = QLabel("")
-        self._bat_lbl.setStyleSheet("color:#a6adc8; font-size:11px;")
-        self._bat_lbl.setFixedWidth(36)
-        row.addWidget(self._bat_lbl)
+        indicators = QVBoxLayout()
+        indicators.setSpacing(1)
+        battery = QHBoxLayout()
+        battery.setSpacing(5)
+        battery.addStretch()
+        self._bat_icon = QLabel()
+        self._bat_lbl = QLabel()
+        self._bat_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._bat_lbl.setAccessibleName(tr("电量"))
+        battery.addWidget(self._bat_icon)
+        battery.addWidget(self._bat_lbl)
+        indicators.addLayout(battery)
 
+        status = QHBoxLayout()
+        status.setSpacing(4)
+        status.addStretch()
         self._dot_lbl = QLabel()
         self._dot_lbl.setFixedWidth(12)
-        row.addWidget(self._dot_lbl)
-
-        self._status_lbl = QLabel(tr(_STATUS_TEXT[robot.status]))
-        self._status_lbl.setFixedWidth(52)
-        self._status_lbl.setStyleSheet(
-            f"color:{_STATUS_COLOR[robot.status]}; font-size:11px;")
-        row.addWidget(self._status_lbl)
+        self._status_lbl = QLabel()
+        status.addWidget(self._dot_lbl)
+        status.addWidget(self._status_lbl)
+        indicators.addLayout(status)
+        row.addLayout(indicators)
 
         # 每机器人独立重连按钮（仅在错误/断开时显示）
         self._recon_btn = QPushButton("↺")
@@ -266,10 +322,13 @@ class RobotListItemWidget(QWidget):
         row.addWidget(self._recon_btn)
 
         self.update_status(robot.status, robot.error_msg or "")
-        if robot.battery is not None:
+        if self._connected:
             self.update_battery(robot.battery)
 
     def update_status(self, status: str, error_msg: str = ""):
+        self._connected = status == STATUS_CONNECTED
+        if not self._connected:
+            self.update_battery(None)
         color = _STATUS_COLOR.get(status, "#6c7086")
         self.setToolTip(tr("错误：{msg}", msg=error_msg)
                         if status == STATUS_ERROR and error_msg else "")
@@ -280,16 +339,20 @@ class RobotListItemWidget(QWidget):
         is_bad = status in (STATUS_ERROR, STATUS_DISCONNECTED)
         self._recon_btn.setVisible(is_bad)
 
-    def update_battery(self, pct: int):
-        color = "#a6e3a1" if pct > 20 else "#f9e2af" if pct > 10 else "#f38ba8"
-        self._bat_lbl.setText(f"{pct}%")
-        self._bat_lbl.setStyleSheet(f"color:{color}; font-size:11px;")
+    def update_battery(self, pct: Optional[int]):
+        pct = pct if self._connected else None
+        text, color = _battery_display(pct)
+        self._bat_icon.setPixmap(_battery_icon(pct, color))
+        self._bat_lbl.setText(text)
+        self._bat_lbl.setStyleSheet(f"color:{color}; font-size:12px; font-weight:bold;")
+        self._bat_lbl.setMinimumWidth(max(40, self._bat_lbl.fontMetrics().horizontalAdvance("100%") + 2))
+        hint = tr("暂无电量数据") if text == "—" else tr("剩余电量 {value}", value=text)
+        self._bat_icon.setToolTip(hint)
+        self._bat_lbl.setToolTip(hint)
 
     def update_robot(self, robot: RobotInfo):
-        self._name_lbl.setText(robot.name)
-        address = robot.ip or robot.sn or ""
-        self._addr_lbl.setText(address[:16] + ("…" if len(address) > 16 else ""))
-        self._addr_lbl.setToolTip(address)
+        self._name_lbl.set_value(robot.name)
+        self._addr_lbl.set_value(robot.ip or robot.sn or "")
 
     def set_selected(self, selected: bool):
         with QSignalBlocker(self._select_cb):
@@ -964,7 +1027,7 @@ class RobotListPanel(QWidget):
         widget = RobotListItemWidget(robot)
         widget.reconnectRequested.connect(self._on_item_reconnect)
         widget.selectionToggled.connect(self._on_checkbox_selection)
-        item.setSizeHint(QSize(0, 50))
+        item.setSizeHint(QSize(0, max(56, widget.sizeHint().height() + 5)))
         item.setData(Qt.ItemDataRole.UserRole, robot_id)
         self._list.addItem(item)
         self._list.setItemWidget(item, widget)
@@ -980,6 +1043,7 @@ class RobotListPanel(QWidget):
         widget = self._widget_map.get(robot_id)
         if widget:
             widget.update_robot(robot)
+            widget.update_battery(robot.battery)
 
     def _on_checkbox_selection(self, robot_id: str, checked: bool):
         item = self._item_map.get(robot_id)
@@ -1063,13 +1127,15 @@ class RobotListPanel(QWidget):
         w = self._list.itemWidget(item)
         if isinstance(w, RobotListItemWidget):
             w.update_status(status, error_msg)
+            robot = self._mgr.get_robot(robot_id)
+            if status == STATUS_CONNECTED and robot:
+                w.update_battery(robot.battery)
 
     def _on_battery_updated(self, robot_id: str, pct: int):
-        item = self._item_map.get(robot_id)
-        if not item:
-            return
-        w = self._list.itemWidget(item)
-        if isinstance(w, RobotListItemWidget):
+        # Ignore a queued reading after a disconnect, replacement or newer SOC.
+        robot = self._mgr.get_robot(robot_id)
+        w = self._widget_map.get(robot_id)
+        if w and robot and robot.status == STATUS_CONNECTED and robot.battery == pct:
             w.update_battery(pct)
 
     def _on_selection_changed(self):
@@ -2692,19 +2758,29 @@ class ControlPanel(QWidget):
 
         self._mgr.log_user_action("🚨 紧急停止", f"目标={connected}")
         self._mgr.emergency_stop_go2(connected)
+        self.confirm_g1_emergency(connected)
 
-        g1_ids = self._mgr.g1_ids_among(connected)
-        if g1_ids:
-            g1_names = [r.name for rid in g1_ids if (r := self._mgr.get_robot(rid))]
+    def confirm_g1_emergency(self, ids):
+        # Confirmation runs a nested Qt loop. Never transfer consent to a
+        # replacement robot/connection that appeared while the prompt was up.
+        targets = {rid: (r, r.conn) for rid in ids if (r := self._mgr.get_robot(rid))
+                   and r.is_g1 and r.status == STATUS_CONNECTED and r.conn is not None}
+        if targets:
+            g1_names = [r.name for r, _ in targets.values()]
             ret = QMessageBox.warning(
                 self, tr("⚠️ 确认对 G1 急停？"),
                 tr("G1 急停会立即切阻尼、腿部瞬间卸力——如果这时候正在走跑，会直接摔倒。\n"
                    "这个场景没有实测验证过安全性，确定要继续吗？\n\n"
                    "目标：{names}", names="、".join(g1_names)),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
             if ret == QMessageBox.StandardButton.Yes:
-                self._mgr.log_user_action("🚨 G1 急停确认", f"目标={g1_ids}")
-                self._mgr.emergency_stop_g1(g1_ids)
+                current = [rid for rid, (r, conn) in targets.items()
+                           if self._mgr.get_robot(rid) is r and r.conn is conn
+                           and r.status == STATUS_CONNECTED and r.is_g1]
+                if current:
+                    self._mgr.log_user_action("🚨 G1 急停确认", f"目标={current}")
+                    self._mgr.emergency_stop_g1(current)
 
     # ── 状态 ──
 
@@ -2761,8 +2837,6 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._mcp = MCPController(self)
         self._mcp.bridge.changed.connect(self._refresh_mcp_status)
-        self._mcp_stop.clicked.connect(self._mcp.stop)
-        self._refresh_mcp_status()
         self._install_keyboard_filter()
 
         # 状态栏刷新
@@ -2770,6 +2844,7 @@ class MainWindow(QMainWindow):
         self._status_timer.setInterval(2000)
         self._status_timer.timeout.connect(self._refresh_statusbar)
         self._status_timer.start()
+        self._refresh_mcp_status()
 
         self._manager.command_result.connect(self._on_command_result_sb)
         self._manager.robot_status_changed.connect(self._on_status_change_sb)
@@ -2787,7 +2862,10 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
+        self._mcp_bar = self._build_mcp_bar()
+        outer.addWidget(self._mcp_bar)
         h_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._workspace = h_splitter
         h_splitter.setHandleWidth(3)
 
         self._list_panel = RobotListPanel(self._manager, self._config)
@@ -2811,6 +2889,8 @@ class MainWindow(QMainWindow):
         h_splitter.setCollapsible(1, False)
 
         outer.addWidget(h_splitter, 1)
+        self._mcp_monitor = self._build_mcp_monitor()
+        outer.addWidget(self._mcp_monitor, 1)
 
         self._list_panel.selectionChanged.connect(
             self._control_panel.on_selection_changed)
@@ -2824,15 +2904,128 @@ class MainWindow(QMainWindow):
         sb.addWidget(QLabel("  |  "))
         sb.addWidget(self._sb_conn_lbl)
         sb.addPermanentWidget(self._sb_cmd_lbl)
-        self._mcp_stop = QPushButton(tr("停止 MCP 任务"))
-        self._mcp_stop.setStyleSheet(_DANGER_BTN)
-        sb.addPermanentWidget(self._mcp_stop)
         self._mcp_btn = QPushButton()
         self._mcp_btn.setToolTip(tr("MCP 设置"))
         self._mcp_btn.clicked.connect(self._open_mcp)
         sb.addPermanentWidget(self._mcp_btn)
 
+    def _build_mcp_bar(self):
+        bar = QFrame()
+        bar.setObjectName("mcpBar")
+        bar.setStyleSheet("""
+            QFrame#mcpBar { background:#181825; border-bottom:1px solid #45475a; }
+            QLabel { background:transparent; color:#a6adc8; }
+            QPushButton { padding:8px 22px; border-radius:5px; font-weight:bold;
+                          font-size:15px; background:#89b4fa; color:#11111b; }
+            QPushButton:hover { background:#b4d4ff; }
+            QPushButton#emergency { background:#ed5567; color:#11111b; }
+            QPushButton#emergency:hover { background:#ff8796; }
+        """)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(16, 10, 16, 10)
+        row.setSpacing(12)
+        details = QVBoxLayout()
+        details.setSpacing(2)
+        self._mcp_title = QLabel()
+        self._mcp_title.setStyleSheet("font-size:16px; font-weight:bold; color:#cdd6f4;")
+        self._mcp_activity = QLabel()
+        self._mcp_activity.setTextFormat(Qt.TextFormat.PlainText)
+        self._mcp_activity.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        details.addWidget(self._mcp_title)
+        details.addWidget(self._mcp_activity)
+        row.addLayout(details, 1)
+        self._mcp_takeover = QPushButton(tr("接管"))
+        self._mcp_takeover.setToolTip(tr("关闭 MCP，停止远程任务并恢复手动操作。保留设备连接。"))
+        self._mcp_takeover.clicked.connect(self._take_over_mcp)
+        self._mcp_estop = QPushButton(tr("紧急停止"))
+        self._mcp_estop.setObjectName("emergency")
+        self._mcp_estop.setToolTip(tr("停止全部已连接设备，G1 切阻尼需单独确认。快捷键 Space。"))
+        self._mcp_estop.clicked.connect(self._emergency_stop_mcp)
+        for button in (self._mcp_takeover, self._mcp_estop):
+            button.setMinimumHeight(46)
+            row.addWidget(button)
+        self._mcp_space = QShortcut(QKeySequence("Space"), self)
+        self._mcp_space.setAutoRepeat(False)
+        self._mcp_space.activated.connect(self._emergency_stop_mcp)
+        return bar
+
+    def _build_mcp_monitor(self):
+        """Read-only view. The regular widgets stay alive for the fleet dispatcher."""
+        monitor = QWidget()
+        layout = QVBoxLayout(monitor)
+        layout.setContentsMargins(16, 10, 16, 14)
+        layout.setSpacing(10)
+        self._mcp_progress = QProgressBar()
+        self._mcp_progress.setTextVisible(False)
+        self._mcp_progress.setFixedHeight(5)
+        self._mcp_progress.setStyleSheet(
+            "QProgressBar{background:#313244;border:0;} QProgressBar::chunk{background:#89b4fa;}")
+        layout.addWidget(self._mcp_progress)
+        self._mcp_progress.hide()
+        layout.addWidget(QLabel(tr("设备状态")))
+        table = self._mcp_robots = QTableWidget(0, 5)
+        table.setHorizontalHeaderLabels([tr("设备"), tr("机型"), tr("连接状态"), tr("电量"), tr("控制状态")])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        table.setColumnWidth(3, 100)
+        table.horizontalHeader().setSectionsClickable(False)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(38)
+        table.setIconSize(QSize(26, 12))
+        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setShowGrid(False)
+        table.setAlternatingRowColors(True)
+        table.setStyleSheet("""
+            QTableWidget { background:#181825; alternate-background-color:#202031;
+                           border:1px solid #313244; border-radius:5px; }
+            QHeaderView::section { background:#313244; color:#bac2de; border:0; padding:8px; }
+        """)
+        layout.addWidget(table, 3)
+        layout.addWidget(QLabel(tr("日志")))
+        log = QTextEdit()
+        log.setDocument(self._log_panel._log_edit.document())
+        log.setReadOnly(True)
+        log.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        log.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        scroll = log.verticalScrollBar()
+        scroll.rangeChanged.connect(lambda _, maximum: scroll.setValue(maximum))
+        layout.addWidget(log, 2)
+        for view in (table, log):
+            view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        return monitor
+
+    def _refresh_mcp_robots(self):
+        robots = self._list_panel.get_ordered_robot_infos()
+        table = self._mcp_robots
+        table.setRowCount(len(robots))
+        owners = {"idle": tr("空闲"), "formation": tr("保持队形"), "choreography": tr("编排播放"),
+                  "stopping": tr("停止中")}
+        for index, robot in enumerate(robots):
+            owner = self._manager.motion_status(robot.id).owner
+            pct = robot.battery if robot.status == STATUS_CONNECTED else None
+            battery, color = _battery_display(pct)
+            values = (f"#{index + 1}  {robot.name}", "Go2" if robot.is_go2 else "G1",
+                      tr(_STATUS_TEXT.get(robot.status, robot.status)),
+                      battery,
+                      owners.get(owner, owner) if robot.status == STATUS_CONNECTED else "—")
+            for col, text in enumerate(values):
+                item = table.item(index, col)
+                if item is not None and item.text() == text:
+                    continue
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if col == 2:
+                    item.setForeground(QColor(_STATUS_COLOR.get(robot.status, "#a6adc8")))
+                elif col == 3:
+                    item.setIcon(QIcon(_battery_icon(pct, color)))
+                    item.setForeground(QColor(color))
+                table.setItem(index, col, item)
+
     def _open_mcp(self):
+        if self._mcp.frozen:
+            return
         dialog = self.findChild(MCPSettingsDialog)
         if dialog is None:
             dialog = MCPSettingsDialog(self._mcp.bridge, self._mcp.shutdown, self)
@@ -2843,7 +3036,29 @@ class MainWindow(QMainWindow):
 
     def _refresh_mcp_status(self):
         bridge = self._mcp.bridge
-        self._mcp_stop.setVisible(bridge.allow_control)
+        frozen = self._mcp.frozen
+        if frozen and self._workspace.isEnabled():
+            panel = self._control_panel
+            for movement in panel.findChildren(MovementButtonPanel):
+                movement.release_all()
+            panel._input_context = None
+            panel._zero_send_count = 4
+        self._workspace.setEnabled(not frozen)
+        self._workspace.setVisible(not frozen)
+        self._mcp_monitor.setVisible(frozen)
+        self._status_timer.setInterval(500 if frozen else 2000)
+        self._mcp_btn.setEnabled(not frozen)
+        self._mcp_btn.setVisible(not frozen)
+        self._mcp_bar.setVisible(frozen)
+        self._mcp_space.setEnabled(frozen)
+        self._update_keyboard_panel()
+        for dialog in self.findChildren(MCPSettingsDialog):
+            if frozen:
+                dialog.hide()
+            dialog.setEnabled(not frozen)
+        if frozen:
+            self._refresh_statusbar()
+            return
         if not bridge.is_listening():
             self._mcp_btn.setText(tr("MCP 设置"))
             self._mcp_btn.setStyleSheet(_LIST_BTN)
@@ -2854,18 +3069,57 @@ class MainWindow(QMainWindow):
         self._mcp_btn.setText(label)
         self._mcp_btn.setStyleSheet(_SAVE_BTN if bridge.token else _DANGER_BTN)
 
+    def _refresh_mcp_activity(self):
+        self._mcp_progress.setVisible(self._mcp.player is not None and not self._mcp.emergency)
+        if self._mcp.emergency:
+            self._mcp_title.setText(tr("已请求紧急停止"))
+            self._mcp_activity.setText(tr("MCP 已关闭。请现场确认设备状态后接管。"))
+        elif self._mcp.initialized:
+            self._mcp_title.setText(tr("MCP 控制中") if self._mcp.bridge.allow_control
+                                    else tr("MCP 已连接 · 未授权实机控制"))
+            if self._mcp.player:
+                dance = self._mcp._dance_status()
+                self._mcp_progress.setRange(0, dance["duration_ms"])
+                self._mcp_progress.setValue(dance["elapsed_ms"])
+                self._mcp_activity.setText(tr("正在播放 {name}  ·  {elapsed:.1f} / {total:.1f} 秒",
+                                               name=dance["filename"], elapsed=dance["elapsed_ms"] / 1000,
+                                               total=dance["duration_ms"] / 1000))
+            else:
+                self._mcp_activity.setText(tr("本地操作已锁定。接管将关闭 MCP 并停止远程任务。"))
+
+    def _take_over_mcp(self):
+        if not self._mcp.frozen:
+            return
+        try:
+            self._mcp.shutdown()
+        except OSError:
+            logger.warning("清理 MCP 本机连接文件失败")
+        self._mcp.emergency = False
+        self._refresh_mcp_status()
+        self._manager.log_user_action("本地接管，MCP 已关闭")
+
+    def _emergency_stop_mcp(self):
+        if not self._mcp.frozen:
+            return
+        try:
+            self._mcp.emergency_stop()
+        except OSError:
+            logger.warning("清理 MCP 本机连接文件失败")
+        self._refresh_mcp_status()
+        self._control_panel.confirm_g1_emergency(list(self._manager.robots))
+
+    def _update_keyboard_panel(self):
+        self._kb_filter.set_panel(None if self._mcp.frozen else self._control_panel.get_active_panel())
+
     def _install_keyboard_filter(self):
         self._kb_filter = KeyboardMoveFilter(parent=self)
-
-        def _update_panel():
-            self._kb_filter.set_panel(
-                self._control_panel.get_active_panel())
-
-        self._control_panel._stack.currentChanged.connect(
-            lambda _: _update_panel())
+        self._control_panel._stack.currentChanged.connect(self._update_keyboard_panel)
         self.installEventFilter(self._kb_filter)
 
     def _refresh_statusbar(self):
+        if self._mcp.frozen:
+            self._refresh_mcp_robots()
+            self._refresh_mcp_activity()
         robots = self._manager.robots
         total  = len(robots)
         conn   = sum(1 for r in robots.values()

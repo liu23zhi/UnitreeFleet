@@ -10,8 +10,15 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QApplication, QComboBox, QPushButton
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QComboBox,
+    QMessageBox,
+    QPushButton,
+)
 from test_relative_position_backend import _FakeRobot
 
 import fleet_mcp
@@ -19,6 +26,7 @@ from backend import RTC_TOPIC, SPORT_CMD, STATUS_CONNECTED, ConfigManager, Robot
 from choreography import ChoreoEditorDialog, ChoreoLibraryDialog, ChoreoScript
 from dialogs import PresetEditorDialog
 from fleet_mcp import ToolError
+from go2_avoidance import AvoidanceState
 from main_window import ConfigPickerDialog, MainWindow, SaveConfigDialog
 from mcp_bridge import LocalBridge
 from mcp_dance import DanceLibrary
@@ -60,13 +68,250 @@ class AppTests(unittest.TestCase):
                                             {"action": "Dance1"}]}]}
         self.play = {"filename": "问候.json", "robot_ids": ["a", "b"]}
 
-    def test_authoring_without_motion_and_hot_update(self):
+    def start_client(self):
+        self.mcp.bridge.start(allow_control=True)
+        self.mcp.initialize()
+
+    def test_only_takeover_and_emergency_remain_after_client_initialize(self):
+        self.window.show()
+        self.window._mcp_btn.click()
+        settings = self.window.findChild(MCPSettingsDialog)
+        settings._control.setChecked(True)
+        settings._apply.click()
+        self.assertTrue(self.window._workspace.isEnabled())
+        self.assertTrue(settings.isVisible())
+        with patch.object(fleet_mcp, "DIRECTORY", self.directory), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(fleet_mcp.local_initialize, {
+                "protocolVersion": fleet_mcp.VERSIONS[0], "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"}})
+            while not future.done():
+                self.app.processEvents()
+                time.sleep(.005)
+            future.result()
+        self.assertFalse(settings.isVisible())
+        self.assertFalse(self.window._workspace.isEnabled())
+        self.assertFalse(self.window._mcp_btn.isEnabled())
+        self.assertEqual({b for b in self.window.findChildren(QAbstractButton) if b.isVisible()},
+                         {self.window._mcp_takeover, self.window._mcp_estop})
+        args = {"reference_id": "a", "follower_id": "b"}
+        self.call("select_pair", args)
+        self.assertEqual(self.call("fleet_status", {})["selected_ids"], ["a", "b"])
+        self.assertTrue(self.window._control_panel._joystick_timer.isActive())
+        with patch.object(self.manager, "begin_manual_gesture") as gesture:
+            QTest.keyClick(self.window, Qt.Key.Key_W)
+            self.window._control_panel.get_active_panel()._btn_fwd.click()
+            gesture.assert_not_called()
+        self.call("dance_save", self.program)
+        self.call("dance_play", self.play)
+        self.assertFalse(self.mcp.player.isVisible())
+        self.assertTrue(self.mcp.player._timer.isActive())
+        self.assertIn(self.play["filename"], self.window._mcp_activity.text())
+        self.assertTrue(self.window._mcp_progress.isVisible())
+        self.assertEqual(self.window._mcp_robots.item(0, 4).text(), "编排播放")
+        self.manager.robots["a"].battery = 78
+        self.window._refresh_statusbar()
+        self.assertEqual(self.window._mcp_robots.item(0, 3).text(), "78%")
+        self.mcp.initialize()  # another client cannot restart the timeline
+        self.assertTrue(self.mcp.player._timer.isActive())
+        self.window._mcp_takeover.click()
+        self.assertTrue(self.window._workspace.isEnabled())
+        self.assertTrue(self.window._workspace.isVisible())
+        self.assertFalse(self.window._mcp_monitor.isVisible())
+        self.assertFalse(self.window._mcp_bar.isVisible())
+        self.assertFalse(self.mcp.bridge.is_listening())
+        self.assertListEqual(list(self.manager.robots), ["a", "b"])
+        with self.assertRaises(ToolError):
+            self.call("dance_play", self.play)
+        with patch.object(self.manager, "begin_manual_gesture", return_value={}) as gesture:
+            QTest.keyClick(self.window, Qt.Key.Key_W)
+            gesture.assert_called_once_with(["a", "b"])
+
+    def test_busy_local_action_refuses_handshake_without_stealing_control(self):
+        self.mcp.bridge.start(allow_control=True)
+        lease = self.manager.begin_choreography_control(["a"])
+        with self.assertRaises(ToolError):
+            self.mcp.initialize()
+        self.assertTrue(self.window._workspace.isEnabled())
+        self.assertIs(self.manager._playback_lease, lease)
+        self.manager.end_choreography_control(lease)
+        self.mcp.initialize()
+        self.assertTrue(self.mcp.frozen)
+
+    def test_frozen_controls_allow_remote_hold_and_takeover_releases_it(self):
+        self.window.show()
+        self.start_client()
+        self.manager.avoidance_state = Mock(return_value=AvoidanceState(status="verified", actual=True))
+        pair = {"reference_id": "a", "follower_id": "b"}
+        self.call("select_pair", pair)
+        self.manager.set_ground_alignment("a", {"a": (0., 0., 0., 0.), "b": (0., 1., 0., 0.)},
+                                          {"a": "odom", "b": "odom"})
+        self.call("start_hold", pair)
+        end = time.monotonic() + 2
+        while time.monotonic() < end:
+            for r in self.manager.robots.values():
+                callback = r.conn.datachannel.pub_sub.subscriptions.get(RTC_TOPIC["LIDAR_LOCALIZATION_ODOM"])
+                if callback:
+                    callback({"header": {"frame_id": "odom"}, "pose": {"pose": {
+                        "position": {"x": 0., "y": 0., "z": 0.},
+                        "orientation": {"x": 0., "y": 0., "z": 0., "w": 1.}}}})
+            self.app.processEvents()
+            if self.call("fleet_status", {})["hold"] == "ready":
+                break
+            time.sleep(.01)
+        else:
+            self.fail("MCP hold did not become ready while the GUI was locked")
+        self.assertTrue(self.mcp.frozen)
+        self.window._mcp_takeover.click()
+        self.assertFalse(self.mcp.fleet.busy())
+        self.assertFalse(self.window._control_panel._manual_hold_check.isChecked())
+        end = time.monotonic() + 1
+        while self.manager._manual_hold_state and time.monotonic() < end:
+            time.sleep(.01)
+        self.assertIsNone(self.manager._manual_hold_state)
+
+    def test_live_battery_is_shared_between_the_list_and_the_locked_monitor(self):
+        self.start_client()
+        robot = self.manager.robots["a"]
+        self.manager._submit(self.manager._setup_go2_monitoring("a")).result(timeout=1)
+        callback = robot.conn.datachannel.pub_sub.subscriptions[RTC_TOPIC["LOW_STATE"]]
+        row = self.window._list_panel._widget_map["a"]
+        for value in (84, 0):
+            callback({"data": {"bms_state": {"soc": value}}})
+            self.window._refresh_statusbar()
+            item = self.window._mcp_robots.item(0, 3)
+            self.assertFalse(item.icon().isNull())
+            self.assertEqual(item.text(), f"{value}%")
+            self.assertEqual(row._bat_lbl.text(), item.text())
+            self.assertEqual(self.call("fleet_status", {})["robots"][0]["battery"], value)
+        self.manager._set_error("a", "disconnected")
+        callback({"data": {"bms_state": {"soc": 90}}})
+        self.window._refresh_statusbar()
+        self.assertEqual(self.window._mcp_robots.item(0, 3).text(), "—")
+        self.window._mcp_takeover.click()
+        self.assertEqual(row._bat_lbl.text(), "—")
+
+    def test_estop_interrupts_timeline_and_stops_unselected_robots_without_recovery(self):
+        self.start_client()
+        del self.manager.stop_choreography
+        for robot in self.manager.robots.values():
+            robot.conn.datachannel.pub_sub.publish_request_new = AsyncMock()
+            robot.conn.disconnect = AsyncMock()
+        self.assertEqual(self.call("fleet_status", {})["selected_ids"], [])
+        self.call("dance_save", self.program)
+        self.call("dance_play", self.play)
+        self.window._mcp_estop.click()
+        self.assertIsNone(self.mcp.player)
+        self.assertEqual(self.mcp._dance_status()["state"], "interrupted")
+        self.assertIsNone(self.manager._playback_lease)
+        self.assertFalse(self.mcp.bridge.is_listening())
+        self.assertTrue(self.mcp.frozen)
+        self.assertFalse(self.window._workspace.isEnabled())
+        self.window._mcp_takeover.click()
+        self.assertFalse(self.mcp.frozen)
+        self.window.close()
+        for robot in self.manager.robots.values():
+            pub = robot.conn.datachannel.pub_sub
+            self.assertEqual([c.args for c in pub.publish_request_new.await_args_list], [
+                (RTC_TOPIC["SPORT_MOD"], {"api_id": SPORT_CMD["StopMove"], "priority": 1}),
+                (RTC_TOPIC["SPORT_MOD"], {"api_id": SPORT_CMD["Damp"], "priority": 1})])
+            self.assertEqual([topic for topic, *_ in pub.published], [RTC_TOPIC["WIRELESS_CONTROLLER"]])
+
+    def test_space_stops_without_selection_even_when_takeover_has_focus(self):
+        self.window.show()
+        self.start_client()
+        self.window.activateWindow()
+        self.window._mcp_takeover.setFocus()
+        self.app.processEvents()
+        with patch.object(self.manager, "emergency_stop_all_go2") as estop:
+            QTest.keyClick(self.window._mcp_takeover, Qt.Key.Key_Space)
+            estop.assert_called_once_with()
+        self.assertTrue(self.mcp.emergency)
+        self.assertFalse(self.mcp.bridge.is_listening())
+
+    def test_estop_clears_wait_only_playback_without_motion_lease(self):
+        self.start_client()
+        for track in self.program["tracks"]:
+            track["steps"] = [{"action": "wait", "duration_ms": 500}]
+        self.call("dance_save", self.program)
+        self.call("dance_play", self.play)
+        self.assertIsNone(self.manager._playback_lease)
+        with patch.object(self.manager, "emergency_stop_all_go2"):
+            self.window._mcp_estop.click()
+        self.assertIsNone(self.mcp.player)
+        self.stop.assert_not_called()
+
+    def test_g1_confirmation_follows_go2_stop_and_disallows_replaced_connection(self):
+        robot = self.manager.robots["b"]
+        robot.robot_type = "g1"
+        for confirm, replace in [(False, False), (True, True), (True, False)]:
+            self.start_client()
+            observations = []
+            def prompt(*args):
+                observations.append((go2.called, self.mcp.bridge.is_listening(), self.mcp.frozen))
+                if replace:
+                    robot.conn = _FakeRobot("b")
+                return QMessageBox.StandardButton.Yes if confirm else QMessageBox.StandardButton.No
+            with (patch.object(self.manager, "emergency_stop_all_go2") as go2,
+                  patch.object(self.manager, "emergency_stop_g1") as g1,
+                  patch("main_window.QMessageBox.warning", side_effect=prompt)):
+                self.window._mcp_estop.click()
+                self.assertEqual(observations, [(True, False, True)])
+                if confirm and not replace:
+                    g1.assert_called_once_with(["b"])
+                else:
+                    g1.assert_not_called()
+                self.assertTrue(self.mcp.frozen)
+                self.window._mcp_takeover.click()
+
+    def test_mixed_estop_retires_delayed_work_before_g1_confirmation(self):
+        self.start_client()
+        self.manager.robots["b"].robot_type = "g1"
+        self.program["tracks"][1] = {"robot_type": "g1", "steps": [{"action": "鼓掌"}]}
+        self.call("dance_save", self.program)
+        self.call("dance_play", self.play)
+        player = self.mcp.player
+        delayed = []
+        with patch("choreography.QTimer.singleShot", side_effect=lambda _, fn: delayed.append(fn)):
+            player._schedule_sport_cmd("a", player._script.tracks[0].steps[0], 300)
+        self.send.reset_mock()
+        observed = []
+
+        def confirm(*args):
+            observed.append((player._timer.isActive(), self.manager._playback_lease,
+                             self.mcp.bridge.is_listening(), self.mcp.player))
+            delayed[0]()
+            return QMessageBox.StandardButton.No
+
+        with (patch.object(self.manager, "emergency_stop_all_go2"),
+              patch.object(self.manager, "emergency_stop_g1") as damp,
+              patch("main_window.QMessageBox.warning", side_effect=confirm)):
+            self.window._mcp_estop.click()
+            damp.assert_not_called()
+        self.assertEqual(observed, [(False, None, False, None)])
+        self.send.assert_not_called()
+        self.stop.assert_not_called()
+        self.window.close()
+        self.assertEqual([payload["ly"] for topic, payload, *_ in
+                          self.manager.robots["b"].conn.datachannel.pub_sub.published
+                          if topic == RTC_TOPIC["WIRELESS_CONTROLLER"]], [0.])
+
+    def test_authoring_without_motion_and_takeover_before_reconfiguration(self):
         self.assertFalse(self.mcp.bridge.is_listening())
         self.window._mcp_btn.click()
         settings = self.window.findChild(MCPSettingsDialog)
         self.addCleanup(settings.close)
         settings._apply.click()
         self.assertTrue(self.mcp.bridge.token)
+        self.assertTrue(settings.isVisible())
+        self.assertTrue(settings._copy_token.isEnabled())
+        self.assertFalse(self.mcp.frozen)
+        with self.assertRaisesRegex(ToolError, "initialize"):
+            self.call("fleet_status", {})
+        self.assertFalse(self.mcp.frozen)
+        self.mcp.initialize()
+        self.assertFalse(settings.isVisible())
+        self.assertFalse(settings._apply.isEnabled())
+        self.assertTrue(self.call("fleet_status", {})["gui_frozen"])
         self.assertFalse(self.call("fleet_status", {})["allow_control"])
         self.call("dance_save", self.program)
         self.assertTrue(ChoreoScript.load(str(self.directory / "问候.json")).has_any_steps())
@@ -75,22 +320,27 @@ class AppTests(unittest.TestCase):
             with self.assertRaisesRegex(ToolError, "允许"):
                 self.call(name, args)
         self.send.assert_not_called()
+        self.window._mcp_takeover.click()
+        self.assertFalse(self.mcp.bridge.is_listening())
+        self.window._mcp_btn.click()
+        self.assertTrue(settings.isVisible())
         settings._auth.setChecked(False)
         settings._control.setChecked(True)
         settings._apply.click()
         self.assertFalse(self.mcp.bridge.token)
+        self.mcp.initialize()
         self.assertTrue(self.call("fleet_status", {})["allow_control"])
         self.assertEqual(self.call("dance_play", self.play)["state"], "playing")
         self.mcp.player._tick()
         self.assertEqual(self.send.call_args.args[:2], (["a"], SPORT_CMD["Hello"]))
         self.assertEqual(self.manager.motion_status("b").owner, "choreography")
-        settings._control.setChecked(False)
-        settings._apply.click()
-        self.assertEqual(self.call("dance_status", {})["state"], "stopped")
+        self.window._mcp_takeover.click()
+        self.assertFalse(self.mcp.frozen)
+        self.assertFalse(self.mcp.bridge.allow_control)
+        self.assertEqual(self.mcp._dance_status()["state"], "stopped")
         self.stop.assert_called_once_with(["a", "b"])
         self.assertIsNone(self.manager._playback_lease)
         self.assertIsNone(self.mcp.player)
-        settings._stop.click()
         self.assertFalse((self.directory / "mcp-local.json").exists())
 
     def test_local_adapter_round_trip_of_example_across_listener_change(self):
@@ -117,7 +367,7 @@ class AppTests(unittest.TestCase):
             self.send.assert_not_called()
 
     def test_play_rechecks_layout_connection_and_lease(self):
-        self.mcp.bridge.start(allow_control=True)
+        self.start_client()
         self.call("dance_save", self.program)
         for ids in (["a"], ["b", "a"], ["a", "a"]):
             with self.assertRaises(ToolError):
@@ -143,6 +393,7 @@ class AppTests(unittest.TestCase):
 
     def test_round_trip_via_desktop_library_and_editor(self):
         self.mcp.bridge.start()
+        self.mcp.initialize()
         self.call("dance_save", self.program)
         with patch("choreography.CHOREO_AUTO_DIR", str(self.directory)):
             library = ChoreoLibraryDialog(self.manager,
@@ -167,7 +418,7 @@ class AppTests(unittest.TestCase):
         self.send.assert_not_called()
 
     def test_running_script_is_a_snapshot_and_cannot_be_started_twice(self):
-        self.mcp.bridge.start(allow_control=True)
+        self.start_client()
         self.call("dance_save", self.program)
         self.call("dance_play", self.play)
         with self.assertRaises(ToolError):
@@ -183,11 +434,12 @@ class AppTests(unittest.TestCase):
         self.assertEqual(result["elapsed_ms"], 20150)
         self.assertIsNone(self.mcp.player)
         self.call("dance_play", self.play)
-        self.window._mcp_stop.click()
+        self.call("stop", {})
+        self.assertTrue(self.mcp.frozen)
         self.assertEqual(self.call("dance_status", {})["state"], "stopped")
 
     def test_local_takeover_and_service_shutdown_retire_only_owned_playback(self):
-        self.mcp.bridge.start(allow_control=True)
+        self.start_client()
         self.call("dance_save", self.program)
         self.call("dance_play", self.play)
         with patch.object(self.manager, "_submit_motion_stop"):
@@ -202,7 +454,7 @@ class AppTests(unittest.TestCase):
         self.stop.assert_called_once_with(["a", "b"])
 
     def test_window_close_drains_queued_stop_before_disconnect(self):
-        self.mcp.bridge.start(allow_control=True)
+        self.start_client()
         self.call("dance_save", self.program)
         del self.manager.stop_choreography  # exercise the real stop on fake data channels
         sent_before_disconnect = {}
@@ -222,7 +474,7 @@ class AppTests(unittest.TestCase):
                              [SPORT_CMD["StopMove"], SPORT_CMD["RecoveryStand"]])
 
     def test_mixed_tracks_dispatch_and_release_both_robot_types(self):
-        self.mcp.bridge.start(allow_control=True)
+        self.start_client()
         del self.manager.stop_choreography, self.manager.send_sport_cmd_fire_and_forget
         go2, g1 = self.manager.robots.values()
         g1.robot_type = "g1"
@@ -248,7 +500,7 @@ class AppTests(unittest.TestCase):
                          [(RTC_TOPIC["WIRELESS_CONTROLLER"], 0., 0., 0.)])
 
     def test_preset_update_replaces_robots_in_order_without_disclosing_secrets(self):
-        self.mcp.bridge.start(allow_control=True)
+        self.start_client()
         for ids, exists in ((["a"], False), (["b", "a"], True)):
             result = self.call("save_preset", {"name_in_app": "群控", "robot_ids": ids})
             self.assertEqual(result["overwritten"], exists)
@@ -300,7 +552,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(save.config_name, "新")
 
     def test_offline_update_preserves_unexposed_fields(self):
-        self.mcp.bridge.start(allow_control=True)
+        self.start_client()
         original = dict(self.manager.robots["b"].preset_entry(), extra="preserved")
         self.config.save_config("旧", [original])
         for changes in ({}, {"robot_names": ["A", "B"]}, {"token": "unsafe"}):

@@ -11,7 +11,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 with patch.object(logging.handlers, "RotatingFileHandler", return_value=logging.NullHandler()):
-    from backend import ROBOT_TYPE_GO2, RobotInfo, RobotManager
+    from backend import ROBOT_TYPE_GO2, STATUS_CONNECTED, STATUS_RECONNECTING, RobotInfo, RobotManager
     from main_window import RobotListPanel
 
 
@@ -38,6 +38,39 @@ class RobotSelectionTests(unittest.TestCase):
     def click_row(self, robot_id, modifiers=Qt.KeyboardModifier.NoModifier):
         label = self.panel._widget_map[robot_id]._name_lbl
         QTest.mouseClick(label, Qt.MouseButton.LeftButton, modifiers, label.rect().center())
+
+    def test_narrow_list_keeps_battery_visible_and_clears_old_readings(self):
+        self.panel.resize(280, 550)
+        robot = self.manager.robots["a"]
+        robot.name = "编队左侧设备" * 8
+        robot.ip = "192.168.100.123"
+        self.manager.robot_updated.emit("a")
+        widget = self.panel._widget_map["a"]
+        self.assertEqual(widget._bat_lbl.text(), "—")
+        robot.status = STATUS_CONNECTED
+        self.manager.robot_status_changed.emit("a", robot.status, "")
+        for pct, color in ((100, "#a6e3a1"), (20, "#f9e2af"), (10, "#f38ba8"), (0, "#f38ba8")):
+            robot.battery = pct
+            self.manager.robot_battery_updated.emit("a", pct)
+            self.app.processEvents()
+            self.assertEqual(widget._bat_lbl.text(), f"{pct}%")
+            self.assertIn(color, widget._bat_lbl.styleSheet())
+            self.assertFalse(widget._bat_icon.pixmap().isNull())
+            self.assertTrue(widget.rect().contains(widget._bat_lbl.geometry()))
+            self.assertGreaterEqual(widget._bat_lbl.width(), widget._bat_lbl.sizeHint().width())
+            self.assertLess(widget._name_lbl.geometry().right(), widget._bat_icon.geometry().left())
+            self.assertEqual(self.panel._widget_map["b"]._bat_lbl.text(), "—")
+        self.assertEqual(widget._name_lbl.toolTip(), robot.name)
+        self.assertEqual(widget._addr_lbl.toolTip(), robot.ip)
+        robot.status = STATUS_RECONNECTING
+        robot.battery = None
+        self.manager.robot_status_changed.emit("a", robot.status, "")
+        self.manager.robot_battery_updated.emit("a", 50)
+        self.assertEqual(widget._bat_lbl.text(), "—")
+        robot.status = STATUS_CONNECTED
+        self.manager.robot_status_changed.emit("a", robot.status, "")
+        self.manager.robot_battery_updated.emit("a", 50)
+        self.assertEqual(widget._bat_lbl.text(), "—")
 
     def test_ctrl_click_toggles_nonadjacent_rows_then_plain_click_replaces_selection(self):
         self.click_row("a")

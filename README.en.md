@@ -13,6 +13,7 @@ A PyQt6 desktop app for **controlling multiple Unitree robots simultaneously** (
 ## ✨ Highlights
 
 - **Multi-robot concurrency**: Mix any number of Go2 and G1 robots; commands dispatched concurrently via `asyncio.gather`.
+- **Battery levels** appear in both the robot list and the MCP control view. Levels from 11% to 20% are amber and levels up to 10% are red. A dash means the robot is disconnected or has yet to report a reading.
 - **New-firmware support**: Handles the `data2=3` encrypted handshake (Go2 ≥ 1.1.15 / G1 ≥ 1.5.1). Built-in Unitree cloud login to fetch the per-device AES-128 key in one click.
 - **Three ways to add a robot**:
   - `+ Add by IP` — enter IP / SN / AES key (works for both Go2 and G1)
@@ -92,7 +93,9 @@ Choose **Edit preset** to rename a preset, edit robot connection details, or reo
 
 ### MCP choreography and control
 
-Open **MCP settings** in the bottom right. The server starts only when enabled. It defaults to loopback at `http://127.0.0.1:18765/mcp` with a bearer token. Choose a private IPv4 interface to allow clients on the same subnet. HTTP is unencrypted. If you disable authentication, every client that can reach the endpoint can use the enabled tools.
+Open **MCP settings** in the bottom right. The server starts only when enabled. It defaults to loopback at `http://127.0.0.1:18765/mcp` with a bearer token. **Allow LAN access** binds one port on all IPv4 interfaces (`0.0.0.0`). Remote clients use the host's actual IP address. HTTP is unencrypted and clients on other subnets can connect if routing and firewall rules permit. If you disable authentication, every client that can reach the endpoint can use the enabled tools.
+
+Copy the URL and token before connecting. Once a client initializes, only **Take over** and **Emergency stop** remain available locally. Taking over stops MCP and its tasks, restores manual control and keeps device connections. Emergency stop (Space) covers all connected robots. G1 damping requires separate confirmation. After an emergency stop, check the robots before taking over.
 
 Use `dance_catalog`, `dance_preview` and `dance_save` without connecting hardware. Saving replaces a compatible file with the same name in `choreo_auto/`. The [two-Go2 example](examples/双机呼应.json) includes the editable program under `mcp_program`. Playback and preset writes require enabling the session control option locally. Check the entire device order with `fleet_status` before `dance_play`. Use `dance_status` or `stop` to monitor or cancel. [All 20 tools and setup examples (Chinese)](docs/MCP.md).
 

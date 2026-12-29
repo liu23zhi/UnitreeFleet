@@ -22,7 +22,48 @@ class MCPController:
         self.library = DanceLibrary()
         self.player = None
         self._dance = {"state": "idle"}
-        self.bridge = LocalBridge(self.dispatch, parent=window)
+        self.initialized = False
+        self.emergency = False
+        self.bridge = LocalBridge(self.dispatch, parent=window, on_initialize=self.initialize)
+        self.bridge.changed.connect(self._listener_changed)
+
+    @property
+    def frozen(self):
+        return self.initialized or self.emergency
+
+    def _listener_changed(self):
+        if not self.bridge.is_listening():
+            self.initialized = False
+            if self.player is not None or self.fleet.busy():
+                self.stop()
+
+    def initialize(self):
+        """Reserve the UI only after a client reaches the active listener."""
+        if self.emergency or not self.bridge.is_listening():
+            raise ToolError("MCP 已停止，请在本机接管")
+        if self.initialized:
+            return
+        self.fleet.ensure_idle()
+        audio = self.window._control_panel._go2_tab
+        if (QApplication.activePopupWidget() or audio._upload_robot_id is not None
+                or audio._audio_delete_target is not None):
+            raise ToolError("请先结束本机操作后再初始化 MCP")
+        self.initialized = True
+        self.window._refresh_mcp_status()
+
+    def emergency_stop(self):
+        # Invalidate Go2 motion immediately, before socket shutdown or a G1
+        # confirmation dialog can delay the request. Never run normal recovery.
+        self.emergency = True
+        try:
+            self.window._manager.emergency_stop_all_go2()
+        finally:
+            try:
+                if self.player is not None:
+                    self.player.interrupt_for_emergency()
+                self.fleet.stop()
+            finally:
+                self.bridge.stop()
 
     def shutdown(self):
         try:
@@ -36,8 +77,10 @@ class MCPController:
         return self.fleet.stop()
 
     def dispatch(self, name, args):
-        if not self.bridge.is_listening() or not validate(name, args):
+        if self.emergency or not self.bridge.is_listening() or not validate(name, args):
             raise ToolError("MCP 未开启或工具参数无效")
+        if not self.initialized:
+            raise ToolError("请先完成 MCP 初始化（initialize）")
         if name == "stop":
             return self.stop()
         if name in _AUTHORING:
@@ -46,7 +89,7 @@ class MCPController:
             return self._dance_status()
         if name == "fleet_status":
             return dict(self.fleet.dispatch(name, args), dance=self._dance_status(),
-                        allow_control=self.bridge.allow_control)
+                        allow_control=self.bridge.allow_control, gui_frozen=self.frozen)
         if name == "list_presets":
             return {"presets": [
                 {"name_in_app": cfg["name"], "robots": [
@@ -123,7 +166,8 @@ class MCPController:
         self._dance = dict(state="playing", filename=filename, robot_ids=list(ids),
                            duration_ms=script.total_duration_ms())
         player.playback_ended.connect(partial(self._ended, player))
-        player.show()
+        # Keep playback timers alive without exposing a second interactive window.
+        self.window._refresh_statusbar()
         return self._dance_status()
 
     def _dance_status(self):
@@ -139,3 +183,4 @@ class MCPController:
         self.player = None
         player.hide()
         player.deleteLater()
+        self.window._refresh_statusbar()
