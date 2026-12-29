@@ -427,6 +427,69 @@ class MainRelativeHoldTests(unittest.TestCase):
             self.manager.start_manual_relative_position_hold(
                 ["reference", "follower"], "reference").result(timeout=1)
 
+    def test_drive_counts_only_submitted_nonzero_samples_per_robot(self):
+        self._start_idle_calibrated_hold()
+        state = self.manager._manual_hold_state
+        ids = state["robot_ids"]
+        self.assertEqual(state["drive_packets"], dict.fromkeys(ids, 0))
+        self.manager.update_manual_relative_position_input(ids, 0., -.1, 0.).result(1)
+        self.assertTrue(self._publish_until(lambda: min(state["drive_packets"].values()) >= 2))
+        self.manager.update_manual_relative_position_input(ids, 0., 0., 0.).result(1)
+        for rid in ids:
+            commands = self._hold_commands(rid)
+            self.assertAlmostEqual(commands[0]["x"], -.06)
+            self.assertEqual(commands[-1], dict(x=0., y=0., z=0.))
+            self.assertEqual(state["drive_packets"][rid], len(commands) - 1)
+
+    def test_rejected_drive_does_not_increment_and_stops_both(self):
+        self._start_idle_calibrated_hold()
+        state = self.manager._manual_hold_state
+        follower = state["pubs"]["follower"]
+        submit = follower.publish_without_callback
+
+        def reject_nonzero(topic, payload, *args):
+            if topic == RTC_TOPIC["WIRELESS_CONTROLLER"] and payload["ly"]:
+                return False
+            return submit(topic, payload, *args)
+
+        with patch.object(follower, "publish_without_callback", side_effect=reject_nonzero):
+            self.manager.update_manual_relative_position_input(state["robot_ids"], 0., -.1, 0.).result(1)
+            self._wait_for_hold_stop()
+        self.assertEqual(state["drive_packets"], {"reference": 1, "follower": 0})
+        for rid in state["robot_ids"]:
+            self.assertEqual(self._hold_commands(rid)[-1], dict(x=0., y=0., z=0.))
+            self.assertTrue(self._sport_payloads(rid, SPORT_CMD["StopMove"]))
+
+    def test_layout_motion_does_not_count_as_a_drive_submission(self):
+        self._start_idle_calibrated_hold()
+        state = self.manager._manual_hold_state
+        self.manager.start_manual_formation(
+            state["robot_ids"], layout={"reference": (0, 0, 0), "follower": (0, -1.1, 0)},
+        ).result(1)
+        self.assertTrue(self._publish_until(
+            lambda: any(abs(cmd["y"]) > 0 for cmd in self._hold_commands("follower"))))
+        self.assertEqual(state["drive_packets"], {"reference": 0, "follower": 0})
+
+    def test_channel_closing_during_drive_stops_peer_without_counting_drop(self):
+        self._start_idle_calibrated_hold()
+        state = self.manager._manual_hold_state
+        follower = state["pubs"]["follower"]
+
+        def close_channel(*args):
+            follower.channel.readyState = "closed"
+
+        with patch.object(follower, "publish_without_callback", side_effect=close_channel):
+            self.manager.update_manual_relative_position_input(state["robot_ids"], 0., -.1, 0.).result(1)
+            self._wait_for_hold_stop()
+        self.assertEqual(state["drive_packets"], {"reference": 1, "follower": 0})
+        self.assertTrue(self._sport_payloads("reference", SPORT_CMD["StopMove"]))
+
+    def _wait_for_hold_stop(self):
+        deadline = time.monotonic() + 1
+        while self.manager._manual_hold_state is not None and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertIsNone(self.manager._manual_hold_state)
+
     def test_reference_slows_for_a_lagging_follower_and_resumes_when_it_catches_up(self):
         ids = ["reference", "follower"]
         # Test the normal cruise curve outside the compact row speed limit.

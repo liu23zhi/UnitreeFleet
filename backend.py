@@ -1999,7 +1999,7 @@ class RobotManager(QObject):
                 "formation_avoidance_disabled": set(),
             }
             if calibration is not None:
-                state.update(input=None, moving=False)
+                state.update(input=None, moving=False, drive_packets=dict.fromkeys(unique_ids, 0))
                 self._manual_hold_state = state
             task = asyncio.create_task(self._run_relative_position_hold(hold_id, state))
             self._relative_position_hold_tasks[hold_id] = task
@@ -2424,6 +2424,18 @@ class RobotManager(QObject):
                 rid: estimate_ground_pose(calibration[1][rid], (0, 0, 0), odometry[rid])
                 for rid in ids
             }
+
+        def publish_drive(rid, payload):
+            # The SDK normally returns None, even when a closed channel drops
+            # the packet. Count local submissions only, never device ACKs.
+            pub = pubs[rid]
+            if pub.channel.readyState != "open":
+                raise RuntimeError(_t("相对位置保持设备连接已变化"))
+            receipt = pub.publish_without_callback(RTC_TOPIC["WIRELESS_CONTROLLER"], payload)
+            if receipt is False or pub.channel.readyState != "open":
+                raise RuntimeError(_t("保持移动指令未能提交，已停止整组移动。"))
+            if any(payload[k] for k in ("lx", "ly", "rx")):
+                state["drive_packets"][rid] += 1
 
         async def set_formation_avoidance(disabled):
             active = set(state.get("formation_avoidance_disabled") or ())
@@ -3137,9 +3149,9 @@ class RobotManager(QObject):
             state["moving"] = True
             for rid, command in commands.items():
                 payload = self._formation_joystick_payload(command)
-                if not self._motion.dispatch(self._group_dispatch_set(state["motion_tickets"]), self._motion_conn, lambda:
-                        pubs[rid].publish_without_callback(
-                            RTC_TOPIC["WIRELESS_CONTROLLER"], payload),
+                if not self._motion.dispatch(
+                        self._group_dispatch_set(state["motion_tickets"]), self._motion_conn,
+                        partial(publish_drive, rid, payload),
                         intent=(("hold", state["hold_id"]), state["intent"])):
                     raise RuntimeError(_t("控制任务已取消或连接已变化"))
 

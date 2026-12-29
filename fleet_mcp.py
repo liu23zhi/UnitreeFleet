@@ -57,6 +57,8 @@ TOOLS = [
     tool("drive_hold", "实机运动：保持队形短时平移，前、左为正，合速度最多 0.12 m/s，到时停车。", **PAIR,
          forward_mps=number(.12), left_mps=number(.12),
          duration_ms={"type": "integer", "minimum": 100, "maximum": 800}),
+    tool("drive_distance", "实机运动：保持队形直行 4–10 厘米，前正后负。按两机里程计共同制动，不自动补走。用 fleet_status.travel 复核逐机位移。", **PAIR,
+         forward_m=number(.10)),
     *DANCE_TOOLS,
     tool("dance_play", "实机运动：按当前完整设备顺序播放已检查的编排。robot_ids 必须与 fleet_status 的 robots 顺序一致。用 dance_status 查询，用 stop 停止。",
          filename=FILENAME, robot_ids={**ROBOT_IDS, "maxItems": MAX_TRACKS}),

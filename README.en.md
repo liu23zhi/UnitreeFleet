@@ -97,7 +97,7 @@ Open **MCP settings** in the bottom right. The server starts only when enabled. 
 
 Copy the URL and token before connecting. Once a client initializes, only **Take over** and **Emergency stop** remain available locally. Taking over stops MCP and its tasks, restores manual control and keeps device connections. Emergency stop (Space) covers all connected robots. G1 damping requires separate confirmation. After an emergency stop, check the robots before taking over.
 
-Use `dance_catalog`, `dance_preview` and `dance_save` without connecting hardware. Saving replaces a compatible file with the same name in `choreo_auto/`. The [two-Go2 example](examples/双机呼应.json) includes the editable program under `mcp_program`. Playback and preset writes require enabling the session control option locally. Check the entire device order with `fleet_status` before `dance_play`. Use `dance_status` or `stop` to monitor or cancel. [All 20 tools and setup examples (Chinese)](docs/MCP.md).
+Use `dance_catalog`, `dance_preview` and `dance_save` without connecting hardware. Saving replaces a compatible file with the same name in `choreo_auto/`. The [two-Go2 example](examples/双机呼应.json) includes the editable program under `mcp_program`. Playback and preset writes require enabling the session control option locally. Check the entire device order with `fleet_status` before `dance_play`. Use `dance_status` or `stop` to monitor or cancel. [All 21 tools and setup examples (Chinese)](docs/MCP.md).
 
 ---
 

@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication, QWidget
 from test_relative_position_backend import _FakeRobot
-from unitree_webrtc_connect.constants import RTC_TOPIC
+from unitree_webrtc_connect.constants import RTC_TOPIC, SPORT_CMD
 
 from backend import (
     ROBOT_TYPE_G1,
@@ -32,7 +32,10 @@ from mcp_fleet import FleetControl
 
 PAIR = dict(reference_id="b", follower_id="a")
 DRIVE = dict(**PAIR, forward_mps=.08, left_mps=.06, duration_ms=200)
+TRAVEL = dict(**PAIR, forward_m=-.1)
 ADJUST = dict(**PAIR, forward_m=0., left_m=1.1, yaw_deg=0.)
+MOTION_CALLS = (("drive_hold", DRIVE), ("drive_distance", TRAVEL),
+                ("adjust_formation", ADJUST), ("straighten_pair", PAIR))
 
 
 class FleetControlTests(unittest.TestCase):
@@ -321,7 +324,7 @@ class FleetControlTests(unittest.TestCase):
             with check:
                 status = self.call("fleet_status", {})
                 self.assertNotEqual(status["hold"], "ready")
-                for name, args in (("drive_hold", DRIVE), ("adjust_formation", ADJUST), ("straighten_pair", PAIR)):
+                for name, args in MOTION_CALLS:
                     with self.assertRaises(ToolError):
                         self.call(name, args)
 
@@ -369,7 +372,7 @@ class FleetControlTests(unittest.TestCase):
         self.assertAlmostEqual(status["distance_m"], .392, places=3)
         self.assertIn("0.40", status["hold_error"])
         with patch.object(self.manager, "_apply_manual_formation_async") as apply:
-            for name, args in (("drive_hold", DRIVE), ("adjust_formation", ADJUST), ("straighten_pair", PAIR)):
+            for name, args in MOTION_CALLS:
                 with self.assertRaisesRegex(ToolError, "仅可观测"):
                     self.call(name, args)
             apply.assert_not_called()
@@ -444,6 +447,8 @@ class FleetControlTests(unittest.TestCase):
                 self.call("drive_hold", args)
         self.call("drive_hold", DRIVE)
         with self.assertRaises(ToolError):
+            self.call("drive_distance", TRAVEL)
+        with self.assertRaises(ToolError):
             self.call("adjust_formation", ADJUST)
         self.wait_until(lambda: not self.call("fleet_status", {})["driving"])
         packets = [v for topic, v, *_ in self.manager.robots["b"].conn.datachannel.pub_sub.published
@@ -454,6 +459,141 @@ class FleetControlTests(unittest.TestCase):
         self.call("stop", {})
         self.wait_until(lambda: all(self.manager.motion_status(r).owner == "idle" for r in "ab"))
         self.assertFalse(self.control.busy())
+
+    def test_expired_timed_drive_without_submissions_is_not_a_success(self):
+        from mcp_fleet import _drive
+        self.start_hold()
+        state = self.manager._manual_hold_state
+        job = self.manager._submit(_drive(self.manager, state, (0., -.1, 0.), time.monotonic() - .1))
+        with self.assertRaisesRegex(ToolError, "未向两机完整提交"):
+            job.result(timeout=1)
+        self.assertEqual(state["drive_packets"], {"a": 0, "b": 0})
+        self.assertFalse(self._joystick("a") or self._joystick("b"))
+
+    def _joystick(self, rid):
+        return [msg for topic, msg, *_ in self.manager.robots[rid].conn.datachannel.pub_sub.published
+                if topic == RTC_TOPIC["WIRELESS_CONTROLLER"]]
+
+    def _assert_pair_stopped(self, travel):
+        for rid in ("a", "b"):
+            packets = self._joystick(rid)
+            self.assertTrue(any(msg["ly"] < 0 for msg in packets), (rid, packets))
+            self.assertFalse(any(msg["ly"] > 0 for msg in packets), (rid, packets))
+            self.assertEqual(travel["drive_packets"][rid], sum(msg["ly"] < 0 for msg in packets))
+            self.assertEqual([packets[-1][axis] for axis in ("lx", "ly", "rx", "ry")], [0.] * 4)
+            published = self.manager.robots[rid].conn.datachannel.pub_sub.published
+            stop = next((i for i, (topic, msg, *_) in enumerate(published)
+                         if topic == RTC_TOPIC["SPORT_MOD"]
+                         and msg["header"]["identity"]["api_id"] == SPORT_CMD["StopMove"]), None)
+            self.assertIsNotNone(stop, rid)
+            self.assertFalse(any(topic == RTC_TOPIC["WIRELESS_CONTROLLER"] and any(msg.values())
+                                 for topic, msg, *_ in published[stop + 1:]), rid)
+
+    def _distance_run(self, moving_ids):
+        """Simulate feedback independently of the requested distance and stick values."""
+        self.start_hold()
+        self.assertEqual(self.call("drive_distance", TRAVEL)["status"], "pending")
+        self.offsets = dict.fromkeys("ab", 0.)
+        phases = set()
+        next_step = settled_at = None
+
+        def finished():
+            nonlocal next_step, settled_at
+            status = self.call("fleet_status", {})
+            travel = status["travel"]
+            if not travel:
+                return False
+            phase = travel["phase"]
+            phases.add(phase)
+            now = time.monotonic()
+            if phase in ("failed", "cancelled"):
+                return not self.control.job
+            if phase == "completed":
+                self.assertIsNotNone(settled_at, "declared arrival while still moving")
+                return self.control.job is None and now - settled_at >= .5
+            self.assertNotEqual(status["hold"], "ready")
+            if phase == "driving" and next_step is None:
+                next_step = now + .05
+            if next_step is not None and now >= next_step:
+                for rid in moving_ids:
+                    self.offsets[rid] = max(-.092, self.offsets[rid] - .0035)
+                if settled_at is None and all(value == -.092 for value in self.offsets.values()):
+                    settled_at = now
+                next_step = now + .05
+            return False
+
+        self.wait_until(finished, timeout=4.)
+        status = self.call("fleet_status", {})
+        self.assertIn("driving", phases)
+        self.assertEqual(status["travel"]["target_m"], TRAVEL["forward_m"])
+        self.assertEqual(set(status["travel"]["robots"]), {"a", "b"})
+        self._assert_pair_stopped(status["travel"])
+        return status, phases
+
+    def test_drive_distance_requires_ready_pair_and_bounded_signed_distance(self):
+        with self.assertRaises(ToolError):
+            self.call("drive_distance", TRAVEL)
+        self.start_hold()
+        for distance in (-.1, -.04, .04, .1):
+            self.assertTrue(validate("drive_distance", dict(**PAIR, forward_m=distance)))
+        for distance in (0, -.039, .039, -.101, .101, True, float("nan")):
+            with self.assertRaises(ToolError):
+                self.call("drive_distance", dict(**PAIR, forward_m=distance))
+        with self.assertRaises(ToolError):
+            self.call("drive_distance", dict(reference_id="a", follower_id="b", forward_m=-.1))
+        self.assertIsNone(self.control.job)
+        for rid in ("a", "b"):
+            self.assertFalse(self._joystick(rid))
+
+    def test_drive_distance_without_breakaway_never_reports_arrival(self):
+        result, _ = self._distance_run(moving_ids=())
+        self.assertEqual(result["travel"]["phase"], "failed")
+        self.assertEqual(result["last_task"]["status"], "failed")
+        for measured in result["travel"]["robots"].values():
+            self.assertAlmostEqual(measured["forward_m"], 0.)
+
+    def test_drive_distance_measures_common_motion_and_waits_for_settling(self):
+        result, phases = self._distance_run(moving_ids=("a", "b"))
+        self.assertIn("settling", phases)
+        self.assertEqual(result["travel"]["phase"], "completed")
+        self.assertEqual(result["last_task"]["status"], "ok")
+        for measured in result["travel"]["robots"].values():
+            self.assertAlmostEqual(measured["forward_m"], -.092, delta=.004)
+            self.assertAlmostEqual(measured["left_m"], 0.)
+            self.assertAlmostEqual(measured["yaw_deg"], 0.)
+
+    def test_drive_distance_one_stalled_robot_stops_both(self):
+        result, _ = self._distance_run(moving_ids=("b",))
+        self.assertEqual(result["travel"]["phase"], "failed")
+        self.assertEqual(result["last_task"]["status"], "failed")
+        progress = result["travel"]["robots"]
+        self.assertAlmostEqual(progress["a"]["forward_m"], 0.)
+        self.assertTrue(-.05 < progress["b"]["forward_m"] < 0., progress)
+
+    def test_drive_distance_cancel_neutralizes_both_and_disallows_overlap(self):
+        self.start_hold()
+        self.call("drive_distance", TRAVEL)
+        self.wait_until(lambda: all(any(msg["ly"] < 0 for msg in self._joystick(rid)) for rid in "ab"))
+        for name, args in MOTION_CALLS:
+            with self.assertRaises(ToolError):
+                self.call(name, args)
+        self.call("stop", {})
+        self.wait_until(lambda: all(self.manager.motion_status(rid).owner == "idle" for rid in "ab"))
+        status = self.call("fleet_status", {})
+        self.assertEqual(status["travel"]["phase"], "cancelled")
+        self.assertEqual(status["hold"], "off")
+        self._assert_pair_stopped(status["travel"])
+
+    def test_drive_distance_cancel_before_motion_never_sends_a_late_command(self):
+        self.start_hold()
+        self.call("drive_distance", TRAVEL)
+        self.assertEqual(self.call("fleet_status", {})["travel"]["phase"], "measuring")
+        self.call("stop", {})
+        self.wait_until(lambda: self.manager._manual_hold_state is None)
+        result = self.call("fleet_status", {})["travel"]
+        self.assertEqual(result["phase"], "cancelled")
+        self.assertEqual(result["drive_packets"], {"a": 0, "b": 0})
+        self.assertFalse(any(any(msg.values()) for rid in "ab" for msg in self._joystick(rid)))
 
     def test_formation_bounds_and_manual_takeover(self):
         self.start_hold()

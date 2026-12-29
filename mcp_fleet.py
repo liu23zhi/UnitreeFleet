@@ -25,6 +25,7 @@ from formation_layout import (DEFAULT_SPACING_M, MIN_CENTER_CLEARANCE_M, Formati
                               compact_path_ok, row_side, slot_pose)
 from i18n import tr
 from lidar_mapping import PointCloudMap, estimate_planar_preview, transform_points
+from pair_travel import PairTravel
 from relative_position import estimate_ground_pose
 
 
@@ -187,6 +188,7 @@ async def _drive(manager, state, axes, deadline):
     """Even if the GUI stalls, stop renewing input at the original deadline."""
     ids = tuple(state["robot_ids"])
     tickets = state["motion_tickets"]
+    initial = dict(state["drive_packets"])
     try:
         while (remaining := deadline - time.monotonic()) > 0:
             if (manager._manual_hold_state is not state or not state.get("mcp_control")
@@ -198,6 +200,62 @@ async def _drive(manager, state, axes, deadline):
             await asyncio.sleep(min(.05, remaining))
     finally:
         await manager._update_manual_hold_input(ids, (0., 0., 0.), time.monotonic(), state, tickets)
+    if any(state["drive_packets"][r] <= initial[r] for r in ids):
+        raise ToolError("限时窗口内未向两机完整提交移动指令，未自动重发")
+
+
+async def _drive_distance(manager, state, travel, publish):
+    """Observe both robots on the backend loop. Never use the GUI as a stop timer."""
+    ids, tickets = travel.ids, state["motion_tickets"]
+    initial = dict(state["drive_packets"])
+    transforms = dict(state["calibration"][1])
+    axes = (0., math.copysign(.06, travel.target) / _FORMATION_CRUISE_SPEED_MPS, 0.)
+    active = False
+
+    def counts():
+        return {rid: state["drive_packets"][rid] - initial[rid] for rid in ids}
+
+    async def release():
+        await manager._update_manual_hold_input(ids, (0., 0., 0.), time.monotonic(), state, tickets)
+
+    try:
+        while travel.phase != "completed":
+            if travel.cancelled:
+                raise asyncio.CancelledError
+            if (manager._manual_hold_state is not state or not state.get("mcp_control")
+                    or not _avoiding(manager, ids) or state.get("paused") or state.get("formation_spec")
+                    or state["calibration"][1] != transforms
+                    or not manager.manual_relative_slots(ids, travel.reference)):
+                raise ToolError("保持、避障或校准已变化，定距移动已中止")
+            poses = {r: estimate_ground_pose(transforms[r], (0., 0., 0.), state["latest_poses"][r])
+                     for r in ids}
+            now = time.monotonic()
+            travel.observe(poses, state["pose_times"], now)
+            if travel.phase == "driving":
+                if now-travel.started > .25 and not all(counts().values()):
+                    raise ToolError("未向两机完整提交移动指令")
+                active = True
+                await manager._update_manual_hold_input(ids, axes, now, state, tickets)
+            elif active:
+                await release()
+                active = False
+                if not all(counts().values()):
+                    raise ToolError("没有两台设备的移动提交记录")
+            publish(travel.report(counts()))
+            if travel.phase != "completed":
+                await asyncio.sleep(.025)
+        return "，".join(f"{rid} {travel.measured[rid]['forward_m']:.3f} m" for rid in ids)
+    except asyncio.CancelledError:
+        travel.phase, travel.reason = "cancelled", "已取消"
+        raise
+    except Exception as exc:
+        travel.phase = "failed"
+        travel.reason = str(exc) if isinstance(exc, ToolError) else "定距反馈异常"
+        raise ToolError(travel.reason) from None
+    finally:
+        if active:
+            await release()
+        publish(travel.report(counts()))
 
 
 class FleetControl:
@@ -211,6 +269,8 @@ class FleetControl:
         self._last_calibration = self._blocked_alignment = None
         self._calibration_ids = None
         self._calibration_error = ""
+        self._travel_report = None
+        self._travel_run = None
         self.timer = QTimer(window)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self._poll)
@@ -326,7 +386,7 @@ class FleetControl:
                     return
                 if not state or not state.get("mcp_control") or state["formation_result"] != "aligned":
                     raise ToolError("排布未完成，请检查设备和站位")
-            self._record(name, "ok")
+            self._record(name, "ok", result if name == "drive_distance" else "")
         except Exception as exc:
             message = str(exc) if isinstance(exc, ToolError) else "任务失败，请检查应用日志"
             if name == "calibrate_pair":
@@ -343,6 +403,11 @@ class FleetControl:
         if self.job is not None:
             if self.calibration:
                 self._calibration_error = "校准已取消，MCP 已停用旧校准，请重新校准"
+            if self.last_task["name"] == "drive_distance" and not self.job.done():
+                # Stop may revoke the hold before asyncio delivers cancellation.
+                # A late packet-count snapshot must not replace this disposition.
+                self._travel_run.cancelled = True
+                self._travel_report = dict(self._travel_report, phase="cancelled", reason="已取消")
             self._record(self.last_task["name"], "cancelled")
             self.job.cancel()
             self.job = self.calibration = None
@@ -372,7 +437,7 @@ class FleetControl:
             return "reacquiring", state, None
         slot = slots[follower]
         if self.job:
-            activity = {"drive_hold": "driving", "start_hold": "starting"}
+            activity = {"drive_hold": "driving", "drive_distance": "driving", "start_hold": "starting"}
             return activity.get(self.last_task["name"], "adjusting"), state, slot
         if (_clearance_error(slot) or self._local_active() or state.get("formation_spec") or state.get("paused")
                 or state.get("input") or state.get("moving") or not _avoiding(self.manager, ids)
@@ -398,7 +463,8 @@ class FleetControl:
                       presets=[cfg.get("name") for cfg in self.window._config.get_saved_configs()],
                       calibrated=not problem and manager.can_hold_manual_relative_position(selected),
                       calibration=self._measurement(selected), calibration_error=problem,
-                      driving=bool(self.job and self.last_task["name"] == "drive_hold"),
+                      driving=bool(self.job and self.last_task["name"] in ("drive_hold", "drive_distance")),
+                      travel=self._travel_report,
                       last_task=self.last_task)
         if self.pair:
             ref, follower = self.pair
@@ -412,6 +478,7 @@ class FleetControl:
                 times = dict(state["pose_times"])
                 now = manager._loop.time()
                 status.update(pose_age_s={rid: round(now - times[rid], 3) for rid in self.pair},
+                              drive_packets=dict(state["drive_packets"]),
                               pose_skew_s=round(abs(times[ref] - times[follower]), 3))
         status["hold"] = hold
         return status
@@ -464,7 +531,7 @@ class FleetControl:
             self.ensure_idle()
             return self._connect(args["name_in_app"])
         if name not in {"select_pair", "refresh_avoidance", "calibrate_pair",
-                        "start_hold", "drive_hold", "adjust_formation", "straighten_pair"}:
+                        "start_hold", "drive_hold", "drive_distance", "adjust_formation", "straighten_pair"}:
             raise ToolError("未知机群工具")
         pair = ref, follower = args["reference_id"], args["follower_id"]
         manager, panel = self.manager, self.panel
@@ -523,6 +590,17 @@ class FleetControl:
             raise ToolError(reason)
         if mode != "ready":
             raise ToolError("需要空闲且就绪的 MCP 保持")
+        if name == "drive_distance":
+            travel = PairTravel(state["robot_ids"], ref, args["forward_m"], time.monotonic())
+            self._travel_run = travel
+
+            def publish(report):
+                if self._travel_run is travel:
+                    self._travel_report = (dict(report, phase="cancelled", reason="已取消")
+                                           if travel.cancelled else report)
+
+            publish(travel.report(dict.fromkeys(pair, 0)))
+            return self._watch(name, manager._submit(_drive_distance(manager, state, travel, publish)))
         if name == "drive_hold":
             x, y = args["forward_mps"], args["left_mps"]
             if not 0 < math.hypot(x, y) <= .12:

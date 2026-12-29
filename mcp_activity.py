@@ -11,7 +11,7 @@ _TOOLS = {t["name"] for t in TOOLS}
 _POLL_SECONDS = 30
 _DANCE_STATES = {"idle": "空闲", "playing": "播放中", "completed": "时间线完成",
                  "stopped": "已停止播放", "interrupted": "播放中断"}
-_TASKS = {"calibrate_pair": "双机校准", "start_hold": "相对位置保持",
+_TASKS = {"calibrate_pair": "双机校准", "start_hold": "相对位置保持", "drive_distance": "双机定距平移",
           "adjust_formation": "队形微调", "straighten_pair": "原地摆正", "drive_hold": "限时平移"}
 _HOLD_STATES = {"off": "未开启", "local": "本地控制", "starting": "启动中", "ready": "就绪",
                 "reacquiring": "等待位姿恢复", "adjusting": "调整中", "driving": "平移中",
@@ -106,6 +106,8 @@ class MCPActivity:
                 if name == "drive_hold":
                     detail += (f" · 前 {args['forward_mps']:g}、左 {args['left_mps']:g} m/s"
                                f" · {args['duration_ms']} ms")
+                elif name == "drive_distance":
+                    detail += f" · 前向目标 {args['forward_m']:.3f} m"
                 elif name == "adjust_formation":
                     detail += (f" · 目标前 {args['forward_m']:g}、左 {args['left_m']:g} m"
                                f" · 偏航 {args['yaw_deg']:g}°")
@@ -154,6 +156,8 @@ class MCPActivity:
             outcome = {"ok": "完成", "cancelled": "已取消", "ended": "已结束"}[status]
             if name == "drive_hold" and status == "ok":
                 outcome = "输入已结束"
+            if name == "drive_distance" and status == "ok":
+                outcome = f"里程计复核通过 · {reason}"
             if name == "start_hold" and status == "ok":
                 outcome = "启动完成"
             if calibration:
