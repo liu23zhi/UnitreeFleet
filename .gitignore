@@ -1,5 +1,9 @@
 # ─── 含敏感数据，绝不能上传 ───
 unitree_robots_config.json   # 含 AES-128 密钥、邮箱、机器人 IP
+mcp-token
+mcp-local.json
+mcp-settings.json
+mcp.lock
 *.aes
 *.key
 logs/                         # 含真实机器人 IP / SN

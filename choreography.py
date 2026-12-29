@@ -2226,6 +2226,8 @@ class ChoreoPlayerDialog(QDialog):
       - 位置数 / 类型必须完全匹配才能开始；否则提示用户去编排库里裁剪空轨道。
     """
 
+    playback_ended = pyqtSignal(str)
+
     def __init__(self, script: ChoreoScript,
                  manager: RobotManager,
                  ordered_robots: List[RobotInfo],
@@ -2451,6 +2453,7 @@ class ChoreoPlayerDialog(QDialog):
         self._stop_btn.setEnabled(False)
         set_playback_verbose_logging(False)
         self._log(tr("编排已停止：{reason}", reason=reason), "#f9e2af")
+        self.playback_ended.emit("interrupted")
 
     def _lease_ok(self):
         lease = self._playback_lease
@@ -2460,6 +2463,14 @@ class ChoreoPlayerDialog(QDialog):
         self._mgr.revoke_choreography_control(lease, reason)
         self._on_control_lost(lease, reason)
         return False
+
+    def play_once(self) -> bool:
+        """Start a validated, synchronous-preflight script with local stop controls."""
+        if not self._compat_ok or not self._script.has_any_steps():
+            return False
+        self._play_btn.hide()
+        self._on_play()
+        return self._playing
 
     def _on_play(self):
         if self._playing or self._audio_requests or self._playback_lease is not None:
@@ -2592,6 +2603,7 @@ class ChoreoPlayerDialog(QDialog):
             pass
         self._log(tr("⏹ 播放停止"), "#f9e2af")
         self._mgr.log_user_action("编排停止播放", self._script.name)
+        self.playback_ended.emit("stopped")
 
     def _motion_robot_ids(self) -> List[str]:
         robot_ids = [robot_id for track, robot_id in zip(self._script.tracks, self._role_robot_ids)
@@ -2660,6 +2672,7 @@ class ChoreoPlayerDialog(QDialog):
         self._release_lease()
         self._log(tr("🚨 全体紧急停止！"), "#f38ba8")
         self._mgr.log_user_action("编排紧急停止")
+        self.playback_ended.emit("interrupted")
 
     def _tick(self):
         """20ms 定时器：按绝对时间触发各步骤。"""
@@ -3160,6 +3173,7 @@ class ChoreoPlayerDialog(QDialog):
         message = "✅ 编排播放完成，已发送收尾停止+恢复站立" if motion_stopped else "编排播放完成"
         self._log(tr(message), "#a6e3a1")
         self._mgr.log_user_action("编排播放完成", self._script.name)
+        self.playback_ended.emit("completed")
 
     def _log(self, msg: str, color: str = "#a6adc8"):
         ts = _time.strftime("%H:%M:%S")

@@ -16,6 +16,7 @@ import math
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -379,7 +380,8 @@ class ConfigManager:
 
     def __init__(self, path: Optional[str] = None):
         self._path = path or self.DEFAULT_PATH
-        os.makedirs(os.path.dirname(self._path), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(self._path)), exist_ok=True)
+        self._save_lock = threading.RLock()
         self._data: dict = self._load()
         logger.info("ConfigManager 初始化，配置文件：%s", self._path)
 
@@ -395,13 +397,26 @@ class ConfigManager:
                 logger.warning("配置文件损坏，重置：%s", e)
         return {"saved_entries": [], "saved_robots": []}
 
-    def _save(self):
-        try:
-            with open(self._path, "w", encoding="utf-8") as f:
-                json.dump(self._data, f, ensure_ascii=False, indent=2)
-            logger.debug("配置已写入 %s", self._path)
-        except Exception as e:
-            logger.error("保存配置失败: %s", e)
+    def _save(self) -> bool:
+        # The connection worker can also save a robot while the UI edits presets.
+        with self._save_lock:
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", delete=False,
+                        dir=os.path.dirname(os.path.abspath(self._path))) as f:
+                    tmp = f.name
+                    json.dump(self._data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, self._path)
+                return True
+            except (OSError, TypeError, ValueError) as exc:
+                logger.error("保存配置失败: %s", exc)
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                return False
 
     # ---- SN 扫描列表（供 AutoAddDialog）----
     def get_saved_entries(self) -> List[dict]:
@@ -536,24 +551,33 @@ class ConfigManager:
     def get_saved_configs(self) -> List[dict]:
         return list(self._data.get("saved_configs", []))
 
-    def save_config(self, name: str, robots: List[dict]) -> bool:
-        """保存或覆盖一个命名配置。robots 里每项至少包含 ip + robot_type，
-        建议同时附带 name / sn / aes_128_key / token。"""
-        if not name:
+    def save_config(self, name: str, robots: List[dict], *, previous_name=None) -> bool:
+        """同名直接覆盖。编辑时可改名，保留原位置，不合并两个不同配置。"""
+        name = name.strip()
+        if not name or not robots:
             return False
-        configs = self._data.setdefault("saved_configs", [])
-        entry = dict(name=name, created_at=int(time.time()),
-                     robots=list(robots))
-        for i, c in enumerate(configs):
-            if c.get("name") == name:
-                configs[i] = entry
-                self._save()
-                logger.info("覆盖配置：%s（%d 台机器人）", name, len(robots))
-                return True
-        configs.append(entry)
-        self._save()
-        logger.info("新增配置：%s（%d 台机器人）", name, len(robots))
-        return True
+        with self._save_lock:
+            old = self._data.get("saved_configs", [])
+            configs = list(old)
+            names = [c.get("name") for c in configs]
+            target = previous_name if previous_name is not None else name
+            if previous_name is not None and (target not in names or
+                                               (name != target and name in names)):
+                return False
+            now = int(time.time())
+            if target in names:
+                index = names.index(target)
+                entry = dict(configs[index], updated_at=now)
+            else:
+                index = len(configs)
+                entry = dict(created_at=now)
+            entry.update(name=name, robots=[dict(r) for r in robots])
+            configs[index:index + 1] = [entry]
+            self._data["saved_configs"] = configs
+            if not self._save():
+                self._data["saved_configs"] = old
+                return False
+            return True
 
     def delete_saved_config(self, name: str) -> bool:
         configs = self._data.get("saved_configs", [])
@@ -619,6 +643,11 @@ class RobotInfo:
         # Go2 姿态标记：趴下/坐下/站立等姿态指令后置 True，
         # 下次摇杆移动前自动发 RecoveryStand 恢复行走模式
         self.needs_recovery: bool = False
+
+    def preset_entry(self) -> dict:
+        """本地保存专用，包含凭据，不能直接用作 MCP 响应。"""
+        return dict(name=self.name, robot_type=self.robot_type, ip=self.ip or "",
+                    sn=self.sn or "", token=self.token or "", aes_128_key=self.aes_128_key or "")
 
     @property
     def is_go2(self) -> bool:
@@ -723,6 +752,7 @@ class RobotManager(QObject):
         self._avoidance_tasks: set[asyncio.Task] = set()
         self._audio_playback_tasks: Dict[str, asyncio.Task] = {}
         self._motion = MotionAuthority()
+        self._pending_stop_tasks = set()
         self._playback_lock = threading.RLock()
         self._playback_lease = None
         self._precision_connections = {}
@@ -807,7 +837,10 @@ class RobotManager(QObject):
                 return
             self._accept_submissions = False
             for rid in tuple(self._robots):
-                self._motion.transition(rid, self._motion_conn(rid), "stopping", _t("控制器正在关闭"))
+                # A second transition would invalidate the stop just queued by
+                # the player on window close, before it reaches the event loop.
+                if self.motion_status(rid).owner != "stopping":
+                    self._motion.transition(rid, self._motion_conn(rid), "stopping", _t("控制器正在关闭"))
             if self._loop.is_closed():
                 return
             logger.info("RobotManager 关闭，断开所有连接…")
@@ -830,6 +863,14 @@ class RobotManager(QObject):
             self._loop.call_soon_threadsafe(self._loop.stop)
 
     async def _disconnect_all(self):
+        # Stops submitted before shutdown run ahead of this coroutine on the
+        # same loop. Allow the mode reset to finish within the 3s shutdown budget.
+        if self._pending_stop_tasks:
+            _, pending = await asyncio.wait(self._pending_stop_tasks, timeout=2.5)
+            for task in pending:
+                task.cancel()
+            if pending:
+                logger.warning("关闭前停止流程超时，请现场确认设备状态")
         for robot in tuple(self._robots.values()):
             self._drop_avoidance_session(robot)
         for task in tuple(self._avoidance_tasks):
@@ -1281,7 +1322,10 @@ class RobotManager(QObject):
             # The player's final queued G1 joystick sample becomes obsolete
             # when we release this lease. Guarantee a terminal neutral sample on
             # the same connection; this is NOT the confirmed G1 damping action.
-            g1 = [rid for rid in self._motion_targets(lease) if self._robots[rid].is_g1]
+            # Go2 stop tickets have already replaced their playback tickets.
+            # Check each G1 independently, just as in the takeover cleanup below.
+            g1 = [rid for rid, ticket in lease.items()
+                  if self._motion.matches(ticket, self._motion_conn(rid)) and self._robots[rid].is_g1]
             if g1:
                 self._submit_motion_stop(g1, self._neutral_g1_async, _t("编排控制已结束"), go2=False)
             for ticket in lease.values():
@@ -1358,11 +1402,14 @@ class RobotManager(QObject):
                 tickets[rid] = self._motion.transition(rid, robot.conn, "stopping", reason)
 
         async def stop():
+            task = asyncio.current_task()
+            self._pending_stop_tasks.add(task)
             try:
                 valid = self._motion_targets(tickets, stopping=True)
                 if valid:
                     await operation(valid, stop_context=tickets)
             finally:
+                self._pending_stop_tasks.discard(task)
                 for rid, ticket in tickets.items():
                     self._finish_motion_ticket(ticket, reason + " · " + _t("停止流程已结束，未验证物理停稳"))
         return self._submit(stop())

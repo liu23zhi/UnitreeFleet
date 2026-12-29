@@ -1,10 +1,12 @@
 """Unitree Fleet MCP tools and stdio adapter. No Qt, SDK or robot connections here."""
 import http.client
 import json
+import math
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
+from mcp_dance_schema import DANCE_TOOLS, FILENAME, MAX_TRACKS
 
 DIRECTORY = Path(os.environ.get("UNITREE_MCP_DIR", Path.home() / ".unitree_multicontrol"))
 PORT = 18765
@@ -17,11 +19,11 @@ class ToolError(Exception):
     """A reason safe to show to clients, without transport errors or credentials."""
 
 
-def tool(name, description, **fields):
+def tool(name, description, *, optional=(), **fields):
     return {"name": name, "description": description,
             "inputSchema": {"type": "object", "additionalProperties": False,
-                            "properties": fields, "required": list(fields)},
-            "annotations": {"readOnlyHint": name == "fleet_status",
+                            "properties": fields, "required": [k for k in fields if k not in optional]},
+            "annotations": {"readOnlyHint": name in ("fleet_status", "dance_status", "list_presets"),
                             "openWorldHint": True}}
 
 
@@ -31,9 +33,16 @@ def number(limit):
 
 TEXT = {"type": "string", "minLength": 1, "maxLength": 128}
 PAIR = {"reference_id": TEXT, "follower_id": TEXT}
+ROBOT_IDS = {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 128,
+             "uniqueItems": True}
 TOOLS = [
     tool("fleet_status", "查看设备 ID、连接、电量、避障、当前选择、保持、实际相对位置和最近任务结果。"),
-    tool("connect_preset", "按已保存的 Go2 配置名连接，复用已有设备，随后查询 fleet_status。", name_in_app=TEXT),
+    tool("list_presets", "列出已保存的配置名及设备顺序、名称和类型，不返回连接凭据。"),
+    tool("save_preset", "按给定顺序将设备列表中指定的机器人保存为配置，直接覆盖同名配置。不会连接或移动。", name_in_app=TEXT, robot_ids=ROBOT_IDS),
+    tool("update_preset", "离线修改已有配置的名称或各位置的设备名，直接覆盖。robot_names 须按 list_presets 的顺序提供全部名称，保留原连接信息。",
+         optional=("new_name", "robot_names"), name_in_app=TEXT, new_name=TEXT,
+         robot_names={"type": "array", "items": TEXT, "minItems": 1, "maxItems": 128}),
+    tool("connect_preset", "按已保存的配置名连接，复用已有设备，随后查询 fleet_status。", name_in_app=TEXT),
     tool("select_pair", "在主界面选中已连接的两台 Go2。不能抢占已有控制任务。", **PAIR),
     tool("refresh_avoidance", "读取选中两台 Go2 的避障开关，不改变设置。", **PAIR),
     tool("calibrate_pair", "静止采集双机新点云，连续两次互验一致才更新校准。通过 fleet_status 查询结果。", **PAIR),
@@ -43,26 +52,40 @@ TOOLS = [
     tool("drive_hold", "实机运动：保持队形短时平移，前、左为正，合速度最多 0.12 m/s，到时停车。", **PAIR,
          forward_mps=number(.12), left_mps=number(.12),
          duration_ms={"type": "integer", "minimum": 100, "maximum": 800}),
-    tool("stop", "立即撤销 MCP 发起的采集、保持、排布与移动。保留连接；返回值不代表已物理停稳。"),
+    *DANCE_TOOLS,
+    tool("dance_play", "实机运动：按当前完整设备顺序播放已检查的编排。robot_ids 必须与 fleet_status 的 robots 顺序一致。用 dance_status 查询，用 stop 停止。",
+         filename=FILENAME, robot_ids={**ROBOT_IDS, "maxItems": MAX_TRACKS}),
+    tool("dance_status", "查看 MCP 播放状态、文件名、目标设备和时间线进度。"),
+    tool("stop", "立即撤销 MCP 发起的编排、采集、保持、排布与移动。保留连接，返回值不代表已物理停稳。"),
 ]
+_SCHEMAS = {item["name"]: item["inputSchema"] for item in TOOLS}
+
+
+def _matches(field, value):
+    """Check the subset of JSON Schema used by our tools, including nested tracks."""
+    kind = field["type"]
+    if kind == "object":
+        fields = field["properties"]
+        return (isinstance(value, dict) and fields.keys() >= value.keys()
+                and value.keys() >= set(field["required"])
+                and all(_matches(fields[k], v) for k, v in value.items()))
+    if kind == "array":
+        return (isinstance(value, list)
+                and field["minItems"] <= len(value) <= field["maxItems"]
+                and all(_matches(field["items"], item) for item in value)
+                and (not field.get("uniqueItems") or len(set(value)) == len(value)))
+    if kind == "string":
+        return (isinstance(value, str) and value.strip() != "" and value.isprintable()
+                and field.get("minLength", 0) <= len(value) <= field.get("maxLength", 128)
+                and ("enum" not in field or value in field["enum"]))
+    if kind not in ("integer", "number") or type(value) not in (int, float):
+        return False
+    return (field["minimum"] <= value <= field["maximum"]
+            and (type(value) is int or (kind == "number" and math.isfinite(value))))
 
 
 def validate(name, args):
-    spec = next((item for item in TOOLS if item["name"] == name), None)
-    if not spec or not isinstance(args, dict):
-        return False
-    fields = spec["inputSchema"]["properties"]
-    if args.keys() != fields.keys():
-        return False
-    for key, field in fields.items():
-        v = args[key]
-        if field["type"] == "string":
-            if not isinstance(v, str) or not v.strip() or len(v) > field["maxLength"]:
-                return False
-        elif (type(v) not in (int, float) or not field["minimum"] <= v <= field["maximum"]
-              or (field["type"] == "integer" and type(v) is not int)):
-            return False
-    return True
+    return isinstance(name, str) and name in _SCHEMAS and _matches(_SCHEMAS[name], args)
 
 
 def error(rid, code, message):
@@ -87,7 +110,10 @@ def rpc(packet, dispatch):
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
                   "capabilities": {"tools": {"listChanged": False}},
-                  "serverInfo": {"name": "unitree-fleet", "version": "1.0.0"}}
+                  "serverInfo": {"name": "unitree-fleet", "version": "1.1.0"},
+                  "instructions": "编舞先用 dance_catalog、dance_preview，再用 dance_save 保存。"
+                                  "实机播放前用 dance_read 和 fleet_status 核对动作及设备顺序。"
+                                  "实机操作未响应时先查询状态，不要自动重试。"}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
@@ -121,7 +147,7 @@ def local_call(name, args):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": name, "arguments": args}}
     try:
-        conn.request("POST", "/mcp", json.dumps(body), headers)
+        conn.request("POST", "/mcp", json.dumps(body, ensure_ascii=False).encode("utf-8"), headers)
         response = conn.getresponse()
         if response.status != 200:
             raise ToolError(OFFLINE)

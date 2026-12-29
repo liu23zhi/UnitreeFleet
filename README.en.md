@@ -88,6 +88,14 @@ Once fetched, the key is stored in the local config — you don't need to log in
 Save the currently added robots as a named preset: `💾 Save Preset` → name it (e.g. "ShowA").
 Next time, `📂 Load Preset` → pick it → all robots connect at once.
 
+Choose **Edit preset** to rename a preset, edit robot connection details, or reorder the devices offline. **Overwrite** updates the original preset without connecting. Selecting an existing name in **Save Preset** replaces its entire device list.
+
+### MCP choreography and control
+
+Open **MCP settings** in the bottom right. The server starts only when enabled. It defaults to loopback at `http://127.0.0.1:18765/mcp` with a bearer token. Choose a private IPv4 interface to allow clients on the same subnet. HTTP is unencrypted. If you disable authentication, every client that can reach the endpoint can use the enabled tools.
+
+Use `dance_catalog`, `dance_preview` and `dance_save` without connecting hardware. Saving replaces a compatible file with the same name in `choreo_auto/`. The [two-Go2 example](examples/双机呼应.json) includes the editable program under `mcp_program`. Playback and preset writes require enabling the session control option locally. Check the entire device order with `fleet_status` before `dance_play`. Use `dance_status` or `stop` to monitor or cancel. [All 19 tools and setup examples (Chinese)](docs/MCP.md).
+
 ---
 
 ## 🏗 Architecture

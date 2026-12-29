@@ -11,7 +11,7 @@ PyInstaller 打包配置 —— 跨平台 onefile 模式
 
 import os
 import sys
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 block_cipher = None
 is_mac = sys.platform == 'darwin'
@@ -102,7 +102,9 @@ a = Analysis(
         ROOT,
         os.path.join(ROOT, 'unitree_webrtc_connect-master'),
     ],
-    binaries=[],
+    # wasmtime loads _libwasmtime via ctypes before the main window opens.
+    # PyInstaller's default lib*.so pattern misses the leading underscore.
+    binaries=collect_dynamic_libs('wasmtime', search_patterns=['*.dll', '*.dylib', '*.so']),
     datas=datas,
     hiddenimports=hidden_imports,
     hookspath=[],

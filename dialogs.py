@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
 )
 
 from backend import (
-    ConfigManager, RobotManager,
+    ConfigManager, RobotInfo, RobotManager,
     ROBOT_TYPE_GO2, ROBOT_TYPE_G1,
 )
 from i18n import tr
@@ -232,7 +232,8 @@ class AddByIPDialog(QDialog):
 class EditRobotDialog(QDialog):
     """Edit the operator-facing name and network address of one robot."""
 
-    def __init__(self, robot, parent=None, config: Optional[ConfigManager] = None):
+    def __init__(self, robot, parent=None, config: Optional[ConfigManager] = None, *,
+                 preset=False):
         super().__init__(parent)
         self.setWindowTitle(tr("编辑机器人"))
         self.setStyleSheet(_DIALOG_STYLE)
@@ -243,6 +244,14 @@ class EditRobotDialog(QDialog):
 
         root = QVBoxLayout(self)
         form = QFormLayout()
+        self._type = None
+        if preset:
+            self.setWindowTitle(tr("编辑配置中的机器人"))
+            self._type = QComboBox()
+            self._type.addItem("Go2", ROBOT_TYPE_GO2)
+            self._type.addItem("G1", ROBOT_TYPE_G1)
+            self._type.setCurrentIndex(self._type.findData(robot.robot_type))
+            form.addRow(tr("机器人类型"), self._type)
         self._name_edit = QLineEdit(robot.name or "")
         self._name_edit.setPlaceholderText(tr("机器人名称"))
         self._ip_edit = QLineEdit(robot.ip or "")
@@ -252,6 +261,8 @@ class EditRobotDialog(QDialog):
         self._token_edit.setEchoMode(QLineEdit.EchoMode.Password)
         aes_row = QHBoxLayout()
         self._aes_edit = QLineEdit(robot.aes_128_key or "")
+        if preset:
+            self._aes_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self._aes_edit.setPlaceholderText(tr("32 位十六进制密钥"))
         aes_row.addWidget(self._aes_edit, 1)
         fetch = QPushButton(tr("☁ 获取"))
@@ -264,7 +275,8 @@ class EditRobotDialog(QDialog):
         form.addRow(tr("AES 密钥："), aes_row)
         root.addLayout(form)
 
-        hint = QLabel(tr("名称立即更新。IP 变更会重新建立连接。"))
+        hint = QLabel(tr("仅修改此配置，不会连接设备。") if preset else
+                      tr("名称立即更新。IP 变更会重新建立连接。"))
         hint.setStyleSheet("color:#a6adc8; font-size:11px;")
         hint.setWordWrap(True)
         root.addWidget(hint)
@@ -296,17 +308,107 @@ class EditRobotDialog(QDialog):
             "token": self._token_edit.text().strip(),
             "aes_128_key": self._aes_edit.text().strip(),
         }
+        if self._type is not None:
+            self.result["robot_type"] = self._type.currentData()
         self.accept()
 
     def _on_fetch_aes(self):
         sn = self._sn_edit.text().strip()
-        robot_type = self.robot.robot_type
+        robot_type = self._type.currentData() if self._type is not None else self.robot.robot_type
         dlg = UnitreeCloudLoginDialog(sn=sn, robot_type=robot_type,
                                       config=self._config, parent=self)
         if dlg.exec() and dlg.fetched_key:
             self._aes_edit.setText(dlg.fetched_key)
             if dlg.fetched_sn:
                 self._sn_edit.setText(dlg.fetched_sn)
+            if self._type is not None and dlg.fetched_type:
+                self._type.setCurrentIndex(self._type.findData(dlg.fetched_type))
+
+
+class PresetEditorDialog(QDialog):
+    """Edit a private copy until the operator saves the entire ordered preset."""
+
+    def __init__(self, config: ConfigManager, preset: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(tr("编辑配置"))
+        self.setMinimumSize(480, 320)
+        self.setStyleSheet(_DIALOG_STYLE)
+        self._config = config
+        self._original = preset["name"]
+        self._robots = [dict(r) for r in preset["robots"]]
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self._name = QLineEdit(self._original)
+        form.addRow(tr("配置名称："), self._name)
+        layout.addLayout(form)
+        layout.addWidget(QLabel(tr("按编排轨道顺序排列设备。保存会直接更新原配置，不会连接设备。")))
+        self._list = QListWidget()
+        self._list.itemDoubleClicked.connect(lambda: self._edit())
+        layout.addWidget(self._list, 1)
+        actions = QHBoxLayout()
+        for text, callback in [
+                (tr("添加"), lambda: self._edit(add=True)), (tr("编辑"), self._edit),
+                (tr("移除"), self._remove), (tr("↑ 上移"), lambda: self._move(-1)),
+                (tr("↓ 下移"), lambda: self._move(1))]:
+            button = _make_button(text)
+            button.setStyleSheet("min-width:0; padding:5px 8px;")
+            button.clicked.connect(callback)
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = _make_button(tr("取消"))
+        cancel.clicked.connect(self.reject)
+        save = _make_button(tr("覆盖保存"), primary=True)
+        save.clicked.connect(self._save)
+        buttons.addWidget(cancel)
+        buttons.addWidget(save)
+        layout.addLayout(buttons)
+        self._refresh(0)
+
+    def _refresh(self, row):
+        self._list.clear()
+        for i, robot in enumerate(self._robots, 1):
+            address = robot.get("ip") or robot.get("sn") or "?"
+            model = "G1" if robot.get("robot_type") == ROBOT_TYPE_G1 else "Go2"
+            self._list.addItem(f"#{i}   {model}   {robot.get('name') or '?'}   ·   {address}")
+        self._list.setCurrentRow(min(row, len(self._robots) - 1))
+
+    def _edit(self, *, add=False):
+        row = len(self._robots) if add else self._list.currentRow()
+        if row < 0:
+            return
+        data = {} if add else self._robots[row]
+        robot = RobotInfo("", data.get("name", ""), data.get("robot_type", ROBOT_TYPE_GO2),
+                          ip=data.get("ip"), sn=data.get("sn"), token=data.get("token", ""),
+                          aes_128_key=data.get("aes_128_key", ""))
+        dialog = EditRobotDialog(robot, self, config=self._config, preset=True)
+        if dialog.exec() and dialog.result:
+            self._robots[row:row + 1] = [dict(data, **dialog.result)]
+            self._refresh(row)
+
+    def _move(self, offset):
+        row = self._list.currentRow()
+        if row >= 0 and 0 <= row + offset < len(self._robots):
+            self._robots.insert(row + offset, self._robots.pop(row))
+            self._refresh(row + offset)
+
+    def _remove(self):
+        row = self._list.currentRow()
+        if row >= 0:
+            self._robots.pop(row)
+            self._refresh(row)
+
+    def _save(self):
+        name = self._name.text().strip()
+        if not name or not self._robots:
+            QMessageBox.warning(self, self.windowTitle(), tr("请填写配置名称并至少保留一台设备。"))
+            return
+        if not self._config.save_config(name, self._robots, previous_name=self._original):
+            QMessageBox.warning(self, self.windowTitle(), tr("无法更新配置，请检查名称冲突和文件权限。"))
+            return
+        self.config_name = name
+        self.accept()
 
 
 # ──────────────────────────────────────────────────────────

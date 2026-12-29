@@ -1,31 +1,38 @@
 """Stateless Streamable HTTP endpoint; only the Qt thread can accept a tool."""
-from concurrent.futures import Future, TimeoutError
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
-import socket
 import tempfile
 import threading
 import time
+from concurrent.futures import Future, TimeoutError
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from PyQt6.QtCore import QObject, QLockFile, pyqtSignal
+from PyQt6.QtCore import QLockFile, QObject, pyqtSignal
 
-from fleet_mcp import DIRECTORY, MAX_BYTES, OFFLINE, PORT, VERSIONS, ToolError, error, rpc
-
+from fleet_mcp import DIRECTORY, MAX_BYTES, PORT, VERSIONS, ToolError, error, rpc
 
 logger = logging.getLogger("unitree.mcp")
 PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
 def valid_lan(interface):
-    return any(interface.network.subnet_of(block) for block in PRIVATE)
+    return (isinstance(interface, ipaddress.IPv4Interface)
+            and interface.network.prefixlen < 32
+            and any(interface.network.subnet_of(block) for block in PRIVATE))
+
+
+def valid_token(token):
+    return 32 <= len(token) <= 256 and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token) is not None
 
 
 class _Server(ThreadingHTTPServer):
-    allow_reuse_address = False
+    # Allow immediate reconfiguration despite TIME_WAIT on Unix. Windows
+    # SO_REUSEADDR would also permit concurrent listeners on the same port.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(self, interface, port, token, dispatch):
         self.network = interface.network
@@ -85,8 +92,9 @@ class _Handler(BaseHTTPRequestHandler):
         if "Origin" in self.headers or self.headers.get_all("Host") != [self.server.authority]:
             return self.reply(403)
         token = self.server.token
-        if token and not secrets.compare_digest(
-                self.headers.get("Authorization", "").encode(), b"Bearer " + token.encode()):
+        if token and (len(self.headers.get_all("Authorization", [])) != 1
+                      or not secrets.compare_digest(self.headers["Authorization"].encode(),
+                                                    b"Bearer " + token.encode())):
             return self.reply(401)
         if self.headers.get("MCP-Protocol-Version", VERSIONS[0]) not in VERSIONS:
             return self.reply(400)
@@ -111,9 +119,10 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def _save(path, content):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        f.write(content.encode("utf-8"))
+    f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     try:
+        with f:
+            f.write(content.encode("utf-8"))
         os.replace(f.name, path)
     finally:
         if os.path.exists(f.name):
@@ -121,6 +130,7 @@ def _save(path, content):
 
 
 class LocalBridge(QObject):
+    changed = pyqtSignal()
     _request = pyqtSignal(object, object, object, object, object)
 
     def __init__(self, dispatch, *, directory=DIRECTORY, port=PORT, parent=None):
@@ -128,12 +138,27 @@ class LocalBridge(QObject):
         self._request.connect(self._deliver)
         self._dispatch = dispatch
         self._directory = directory
-        self._port = port
+        self.port = port
         self._lock = QLockFile(str(directory / "mcp.lock"))
         self._lock.setStaleLockTime(0)
         self._servers = []
         self._generation = None
         self.token = ""
+        self.lan = None
+        self.allow_control = False
+
+    def saved_options(self):
+        """Only network and authentication preferences survive application exit."""
+        try:
+            data = json.loads((self._directory / "mcp-settings.json").read_text("utf-8"))
+            lan = ipaddress.ip_interface(data["lan"]) if data["lan"] is not None else None
+            port = data.get("port", self.port)
+            if ((lan is None or valid_lan(lan)) and isinstance(data["require_token"], bool)
+                    and type(port) is int and 0 <= port <= 65535):
+                return lan, data["require_token"], port
+        except (KeyError, OSError, TypeError, ValueError, RecursionError):
+            pass
+        return None, True, self.port
 
     def is_listening(self):
         return self._generation is not None
@@ -158,11 +183,14 @@ class LocalBridge(QObject):
             logger.exception("MCP tool failed: %s", name)
             future.set_exception(ToolError("操作失败，请查看应用日志。"))
 
-    def start(self, *, lan=None, require_token=True):
+    def start(self, *, lan=None, port=None, require_token=True, token="", allow_control=False):
         if self.is_listening():
             raise ToolError("MCP 已开启")
         if lan is not None and not valid_lan(lan):
             raise ToolError("请选择局域网网卡和有效的子网掩码")
+        port = self.port if port is None else port
+        if type(port) is not int or not 0 <= port <= 65535:
+            raise ToolError("MCP 端口无效")
         self._directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not self._lock.tryLock(0):
             raise ToolError("另一实例已开启 MCP")
@@ -178,32 +206,47 @@ class LocalBridge(QObject):
                 raise ToolError("应用忙，请核对状态。") from None
 
         try:
+            token_path = self._directory / "mcp-token"
+            save_token = require_token and (bool(token) or not token_path.exists())
             if require_token:
-                path = self._directory / "mcp-token"
-                if not path.exists():
-                    _save(path, secrets.token_urlsafe(32))
-                self.token = path.read_text("utf-8").strip()
-                if len(self.token) < 32 or not self.token.isascii():
+                if save_token:
+                    self.token = token or secrets.token_urlsafe(32)
+                else:
+                    self.token = token_path.read_text("ascii", errors="replace").strip()
+                if not valid_token(self.token):
                     raise ToolError("MCP 令牌无效，请重新生成")
             interfaces = [ipaddress.ip_interface("127.0.0.1/32")]
             if lan is not None:
                 interfaces.append(lan)
             for interface in interfaces:
-                self._servers.append(_Server(interface, self._port, self.token, dispatch))
-            self._generation = generation
-            for server in self._servers:
-                threading.Thread(target=server.serve_forever, args=(.05,), daemon=True).start()
+                server = _Server(interface, port, self.token, dispatch)
+                try:
+                    threading.Thread(target=server.serve_forever, args=(.05,), daemon=True).start()
+                except RuntimeError:
+                    server.server_close()
+                    raise
+                self._servers.append(server)
+            if save_token:
+                _save(token_path, self.token)
+            _save(self._directory / "mcp-settings.json", json.dumps(
+                {"lan": str(lan) if lan else None, "require_token": require_token, "port": port}))
             _save(self._directory / "mcp-local.json", json.dumps(
                 {"port": self._servers[0].server_port, "token": self.token}))
+            self.lan = lan
+            self.port = port
+            self.allow_control = allow_control
+            self._generation = generation
+            self.changed.emit()
         except Exception:
             self.stop()
             raise
 
     def stop(self):
-        self._generation, active = None, self.is_listening()
+        self._generation = None
+        self.allow_control = False
+        self.lan = None
         for server in self._servers:
-            if active:
-                server.shutdown()
+            server.shutdown()
             server.server_close()
         self._servers.clear()
         self.token = ""
@@ -212,3 +255,4 @@ class LocalBridge(QObject):
                 (self._directory / "mcp-local.json").unlink(missing_ok=True)
             finally:
                 self._lock.unlock()
+                self.changed.emit()

@@ -1,0 +1,122 @@
+{
+  "name": "双机呼应",
+  "relative_position": {
+    "enabled": false,
+    "reference_track": 0,
+    "ground_markers": []
+  },
+  "tracks": [
+    {
+      "role_name": "#1 Go2",
+      "robot_type": "go2",
+      "steps": [
+        {
+          "action_type": "sport",
+          "api_id": 1016,
+          "label": "打招呼",
+          "duration_ms": 5000,
+          "parameters": {}
+        },
+        {
+          "action_type": "wait",
+          "api_id": 0,
+          "label": "等待",
+          "duration_ms": 1000,
+          "parameters": {}
+        },
+        {
+          "action_type": "sport",
+          "api_id": 1033,
+          "label": "扭臀",
+          "duration_ms": 5000,
+          "parameters": {}
+        },
+        {
+          "action_type": "wait",
+          "api_id": 0,
+          "label": "等待",
+          "duration_ms": 1000,
+          "parameters": {}
+        }
+      ]
+    },
+    {
+      "role_name": "#2 Go2",
+      "robot_type": "go2",
+      "steps": [
+        {
+          "action_type": "wait",
+          "api_id": 0,
+          "label": "等待",
+          "duration_ms": 1000,
+          "parameters": {}
+        },
+        {
+          "action_type": "sport",
+          "api_id": 1016,
+          "label": "打招呼",
+          "duration_ms": 5000,
+          "parameters": {}
+        },
+        {
+          "action_type": "wait",
+          "api_id": 0,
+          "label": "等待",
+          "duration_ms": 1000,
+          "parameters": {}
+        },
+        {
+          "action_type": "sport",
+          "api_id": 1033,
+          "label": "扭臀",
+          "duration_ms": 5000,
+          "parameters": {}
+        }
+      ]
+    }
+  ],
+  "mcp_program": {
+    "name": "双机呼应",
+    "bpm": 120,
+    "tracks": [
+      {
+        "robot_type": "go2",
+        "steps": [
+          {
+            "action": "Hello"
+          },
+          {
+            "action": "wait",
+            "beats": 2
+          },
+          {
+            "action": "WiggleHips"
+          },
+          {
+            "action": "wait",
+            "beats": 2
+          }
+        ]
+      },
+      {
+        "robot_type": "go2",
+        "steps": [
+          {
+            "action": "wait",
+            "beats": 2
+          },
+          {
+            "action": "Hello"
+          },
+          {
+            "action": "wait",
+            "beats": 2
+          },
+          {
+            "action": "WiggleHips"
+          }
+        ]
+      }
+    ]
+  }
+}

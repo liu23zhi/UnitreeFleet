@@ -17,6 +17,7 @@ import math
 import os
 import time
 from concurrent.futures import CancelledError, Future
+from html import escape
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import (Qt, QSize, QTimer, pyqtSignal, QPoint, QModelIndex,
@@ -45,10 +46,13 @@ from joystick import MovementButtonPanel, KeyboardMoveFilter
 from i18n import tr, get_language, set_language
 from precision_controls import PrecisionMoveInputs
 from go2_safety_panel import Go2SafetyPanel
-from dialogs import AddByIPDialog, AutoAddDialog, ConfirmDeleteDialog, EditRobotDialog
+from dialogs import (AddByIPDialog, AutoAddDialog, ConfirmDeleteDialog,
+                     EditRobotDialog, PresetEditorDialog)
 from mapping_dialog import MappingDialog
 from formation_dialog import FormationLayoutDialog
 from live_preview_panel import LivePreviewPanel
+from mcp_controller import MCPController
+from mcp_settings import MCPSettingsDialog
 from choreography import (ChoreoEditorDialog, ChoreoLibraryDialog,
                           ChoreoScript, RecordingSession, CHOREO_AUTO_DIR,
                           _sanitize_filename, get_sport_duration_ms)
@@ -401,10 +405,14 @@ class SaveConfigDialog(QDialog):
 
         name_row = QHBoxLayout()
         name_row.addWidget(QLabel(tr("配置名称：")))
-        self._name_edit = QLineEdit()
+        names = QComboBox()
+        names.setEditable(True)
+        names.addItems(sorted(self._existing))
+        names.setCurrentIndex(-1)
+        self._name_edit = names.lineEdit()
         self._name_edit.setText(default_name)
         self._name_edit.setPlaceholderText(tr("例：客厅3只 / 演出A组"))
-        name_row.addWidget(self._name_edit, 1)
+        name_row.addWidget(names, 1)
         root.addLayout(name_row)
 
         self._hint_lbl = QLabel("")
@@ -416,6 +424,12 @@ class SaveConfigDialog(QDialog):
         ok_btn = QPushButton(tr("保存"))
         ok_btn.setObjectName("ok")
         ok_btn.setEnabled(bool(self._robots))
+        def update_hint(text):
+            overwrite = text.strip() in self._existing
+            ok_btn.setText(tr("覆盖保存") if overwrite else tr("保存"))
+            self._hint_lbl.setText(tr("保存后将直接替换同名配置中的全部设备。") if overwrite else "")
+        self._name_edit.textChanged.connect(update_hint)
+        update_hint(default_name)
         cancel.clicked.connect(self.reject)
         ok_btn.clicked.connect(self._on_ok)
         btn_row.addStretch()
@@ -428,13 +442,6 @@ class SaveConfigDialog(QDialog):
         if not name:
             self._hint_lbl.setText(tr("⚠ 请填写配置名称"))
             return
-        if name in self._existing:
-            ret = QMessageBox.question(
-                self, tr("覆盖已有配置？"),
-                tr("配置「{name}」已存在，确定覆盖吗？", name=name),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-            if ret != QMessageBox.StandardButton.Yes:
-                return
         self.config_name = name
         self.accept()
 
@@ -487,15 +494,11 @@ class ConfigPickerDialog(QDialog):
             inner_v.setSpacing(4)
             inner_v.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-            for cfg in saved:
-                self._build_config_row(cfg, inner_v)
+            self._rows = inner_v
+            self._load_rows()
 
             scroll.setWidget(inner)
             root.addWidget(scroll, 1)
-
-            # 默认选第一个
-            if self._radios:
-                self._radios[0][0].setChecked(True)
 
         btn_row = QHBoxLayout()
         cancel = QPushButton(tr("取消"))
@@ -508,6 +511,24 @@ class ConfigPickerDialog(QDialog):
         btn_row.addWidget(cancel)
         btn_row.addWidget(ok_btn)
         root.addLayout(btn_row)
+
+    def _load_rows(self, selected_name=None):
+        for radio, _, frame in self._radios:
+            self._btn_group.removeButton(radio)
+            self._rows.removeWidget(frame)
+            frame.deleteLater()
+        self._radios.clear()
+        for cfg in self._config.get_saved_configs():
+            self._build_config_row(cfg, self._rows)
+        if self._radios:
+            current = next((radio for radio, cfg, _ in self._radios
+                            if cfg["name"] == selected_name), self._radios[0][0])
+            current.setChecked(True)
+
+    def _edit_config(self, cfg):
+        dialog = PresetEditorDialog(self._config, cfg, self)
+        if dialog.exec():
+            self._load_rows(dialog.config_name)
 
     def _build_config_row(self, cfg: dict, parent_layout: QVBoxLayout):
         frame = QFrame()
@@ -524,6 +545,7 @@ class ConfigPickerDialog(QDialog):
         top.addWidget(radio)
 
         name_lbl = QLabel(cfg.get("name", "?"))
+        name_lbl.setTextFormat(Qt.TextFormat.PlainText)
         name_lbl.setStyleSheet("font-weight: bold; color: #cdd6f4;")
         top.addWidget(name_lbl)
 
@@ -535,6 +557,12 @@ class ConfigPickerDialog(QDialog):
         top.addWidget(count_lbl)
 
         top.addStretch()
+
+        edit_btn = QPushButton(tr("编辑配置"))
+        edit_btn.setStyleSheet("padding:2px 8px;min-width:0;color:#89b4fa;")
+        edit_btn.setFixedHeight(22)
+        edit_btn.clicked.connect(lambda: self._edit_config(cfg))
+        top.addWidget(edit_btn)
 
         del_btn = QPushButton(tr("删除"))
         del_btn.setStyleSheet(
@@ -554,8 +582,8 @@ class ConfigPickerDialog(QDialog):
             key_str = tr("✓ 密钥") if r.get('aes_128_key') else tr("无密钥")
             sub = QLabel(
                 f"  · {'🐕' if r.get('robot_type') == ROBOT_TYPE_GO2 else '🤖'} "
-                f"{r.get('name', '?')}  "
-                f"<span style='color:#585b70;'>{r.get('ip') or r.get('sn') or '?'}</span>"
+                f"{escape(r.get('name') or '?')}  "
+                f"<span style='color:#585b70;'>{escape(r.get('ip') or r.get('sn') or '?')}</span>"
                 f"  <span style='color:{'#a6e3a1' if r.get('aes_128_key') else '#585b70'};font-size:10px;'>"
                 f"{key_str}</span>")
             sub.setStyleSheet("color:#a6adc8; font-size:11px;")
@@ -1155,19 +1183,7 @@ class RobotListPanel(QWidget):
         """保存当前机器列表（IP / SN / AES 密钥）为一个命名配置。"""
         logger.info("[用户操作] 点击保存配置")
         # 把当前列表里的机器人按可见顺序快照下来
-        snapshot: List[dict] = []
-        for rid in self.get_ordered_robot_ids():
-            robot = self._mgr.get_robot(rid)
-            if not robot:
-                continue
-            snapshot.append(dict(
-                name=robot.name,
-                robot_type=robot.robot_type,
-                ip=robot.ip or "",
-                sn=robot.sn or "",
-                token=robot.token or "",
-                aes_128_key=robot.aes_128_key or "",
-            ))
+        snapshot = [robot.preset_entry() for robot in self.get_ordered_robot_infos()]
         if not snapshot:
             QMessageBox.information(self, tr("提示"),
                 tr("当前机器人列表为空，请先添加机器人再保存配置。"))
@@ -1175,7 +1191,9 @@ class RobotListPanel(QWidget):
         existing = [c.get("name", "") for c in self._config.get_saved_configs()]
         dlg = SaveConfigDialog(snapshot, existing_names=existing, parent=self)
         if dlg.exec() and dlg.config_name:
-            self._config.save_config(dlg.config_name, snapshot)
+            if not self._config.save_config(dlg.config_name, snapshot):
+                QMessageBox.warning(self, tr("保存当前配置"), tr("无法更新配置，请检查名称冲突和文件权限。"))
+                return
             QMessageBox.information(self, tr("已保存"),
                 tr("配置「{name}」已保存（{n} 台机器人）。",
                    name=dlg.config_name, n=len(snapshot)))
@@ -1793,6 +1811,8 @@ class LogPanel(QWidget):
 # ControlPanel — 右面板
 # ──────────────────────────────────────────────────────────
 class ControlPanel(QWidget):
+    manual_control_requested = pyqtSignal()
+
     def __init__(self, manager: RobotManager, log_panel: LogPanel, parent=None):
         super().__init__(parent)
         self._mgr        = manager
@@ -2278,6 +2298,7 @@ class ControlPanel(QWidget):
             "舞蹈结束，正在自动恢复保持并返回原队形…"))
 
     def _stop_manual_hold_or_formation(self):
+        self.manual_control_requested.emit()
         logger.info("主界面用户点击停止移动/队形 devices=%s hold_checked=%s",
                     self._robot_ids, self._manual_hold_check.isChecked())
         self._cancel_pending_dance_resume("user_stop")
@@ -2393,6 +2414,7 @@ class ControlPanel(QWidget):
 
     def _start_manual_formation(self, *, layout=None, straighten=False,
                                 disable_avoidance=None):
+        self.manual_control_requested.emit()
         self._cancel_pending_dance_resume("formation_request")
         if disable_avoidance is None:
             disable_avoidance = self._layout_needs_avoidance_off(layout)
@@ -2526,6 +2548,7 @@ class ControlPanel(QWidget):
                 self._cancel_precision_move()
 
     def _begin_manual_gesture(self):
+        self.manual_control_requested.emit()
         ids = [rid for rid in self._robot_ids if (robot := self._mgr.get_robot(rid))
                and robot.status == STATUS_CONNECTED]
         self._input_context = self._mgr.begin_manual_gesture(ids)
@@ -2604,6 +2627,7 @@ class ControlPanel(QWidget):
         self._lx = self._ly = self._rx = self._ry = 0.0
         self._zero_send_count = 0
         self._manual_hold_check.setChecked(False)
+        self.manual_control_requested.emit()
         self._cancel_precision_move()
         connected = [rid for rid in self._robot_ids
                      if self._mgr.get_robot(rid) and
@@ -2677,6 +2701,10 @@ class MainWindow(QMainWindow):
         self._manager = RobotManager(parent=self, config=self._config)
 
         self._build_ui()
+        self._mcp = MCPController(self)
+        self._mcp.bridge.changed.connect(self._refresh_mcp_status)
+        self._mcp_stop.clicked.connect(self._mcp.stop)
+        self._refresh_mcp_status()
         self._install_keyboard_filter()
 
         # 状态栏刷新
@@ -2738,6 +2766,35 @@ class MainWindow(QMainWindow):
         sb.addWidget(QLabel("  |  "))
         sb.addWidget(self._sb_conn_lbl)
         sb.addPermanentWidget(self._sb_cmd_lbl)
+        self._mcp_stop = QPushButton(tr("停止 MCP 任务"))
+        self._mcp_stop.setStyleSheet(_DANGER_BTN)
+        sb.addPermanentWidget(self._mcp_stop)
+        self._mcp_btn = QPushButton()
+        self._mcp_btn.setToolTip(tr("MCP 设置"))
+        self._mcp_btn.clicked.connect(self._open_mcp)
+        sb.addPermanentWidget(self._mcp_btn)
+
+    def _open_mcp(self):
+        dialog = self.findChild(MCPSettingsDialog)
+        if dialog is None:
+            dialog = MCPSettingsDialog(self._mcp.bridge, self._mcp.shutdown, self)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _refresh_mcp_status(self):
+        bridge = self._mcp.bridge
+        self._mcp_stop.setVisible(bridge.allow_control)
+        if not bridge.is_listening():
+            self._mcp_btn.setText(tr("MCP 设置"))
+            self._mcp_btn.setStyleSheet(_LIST_BTN)
+            return
+        label = tr("MCP · 局域网") if bridge.lan else tr("MCP · 本机")
+        if not bridge.token:
+            label += tr(" · 无令牌")
+        self._mcp_btn.setText(label)
+        self._mcp_btn.setStyleSheet(_SAVE_BTN if bridge.token else _DANGER_BTN)
 
     def _install_keyboard_filter(self):
         self._kb_filter = KeyboardMoveFilter(parent=self)
@@ -2787,6 +2844,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         logger.info("应用关闭，断开所有连接")
+        try:
+            self._mcp.shutdown()
+        except OSError:
+            logger.warning("清理 MCP 本机连接文件失败")
         mapping_dialog = getattr(self._control_panel, "_mapping_dialog", None)
         if mapping_dialog:
             mapping_dialog.close()
