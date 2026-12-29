@@ -8,15 +8,28 @@ import math
 from fleet_mcp import ToolError
 
 
+def _finite(value):
+    try:
+        return not isinstance(value, bool) and math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 class PairTravel:
-    def __init__(self, ids, reference, target, now):
+    def __init__(self, ids, reference, target, now, *, min_brake_observation_s=.40):
         if type(target) not in (int, float) or not .04 <= abs(target) <= .10:
             raise ToolError("双机定距范围为 4 至 10 厘米，前进为正，后退为负")
         self.ids = tuple(ids)
-        if len(self.ids) != 2 or len(set(self.ids)) != 2 or reference not in self.ids:
+        if (len(self.ids) != 2 or not all(isinstance(r, str) and r for r in self.ids)
+                or len(set(self.ids)) != 2 or reference not in self.ids):
             raise ToolError("双机定距需要两台不同设备和有效基准机")
+        if not _finite(now):
+            raise ToolError("定距时钟异常")
+        if not _finite(min_brake_observation_s) or not .40 <= min_brake_observation_s <= 1.2:
+            raise ToolError("停止后最短留观时间须在 0.4 至 1.2 秒之间")
         self.reference = reference
         self.target = target
+        self.min_brake_observation_s = float(min_brake_observation_s)
         self.created = now
         self.last_poll = now
         self.phase = "measuring"
@@ -35,35 +48,53 @@ class PairTravel:
         self.previous_progress = dict(self.best)
         self.progress_at = {}
         self.reason = ""
+        self.failure_code = None
+        self.failure_robot_id = None
+        self.progress_gap_m = None
+
+    def _fail(self, code, reason, robot=None):
+        # Freeze the first failure sample. Post-stop monitoring must not make
+        # this run successful, or overwrite what triggered the original stop.
+        self.phase = "failed"
+        self.failure_code = code
+        self.failure_robot_id = robot
+        self.reason = reason
+        raise ToolError(reason)
 
     def observe(self, poses, stamps, now):
-        if self.phase == "completed":
+        if self.phase == "failed":
+            raise ToolError(self.reason)
+        if self.phase in ("completed", "cancelled"):
             return
-        if not math.isfinite(now) or now < self.last_poll:
-            raise ToolError("定距时钟异常")
+        if not _finite(now) or now < self.last_poll:
+            self._fail("invalid_clock", "定距时钟异常")
         self.last_poll = now
-        if not all(r in poses and len(poses[r]) == 3 and all(math.isfinite(v) for v in poses[r])
-                   for r in self.ids):
-            raise ToolError("双机位姿无效")
-        if (not all(r in stamps and 0 <= now-stamps[r] <= .15 for r in self.ids)
+        for r in self.ids:
+            if r not in poses or len(poses[r]) != 3 or not all(_finite(v) for v in poses[r]):
+                self._fail("invalid_pose", "双机位姿无效", r)
+        if (not all(r in stamps and _finite(stamps[r]) and 0 <= now-stamps[r] <= .15 for r in self.ids)
                 or abs(stamps[self.ids[0]]-stamps[self.ids[1]]) > .10
                 or (self.stamps and any(not 0 <= stamps[r]-self.stamps[r] <= .20 for r in self.ids))):
-            raise ToolError("双机位姿过期或不同步，定距移动已中止")
+            self._fail("stale_feedback", "双机位姿过期或不同步，定距移动已中止")
         if self.phase == "measuring" and now-self.created > 1.2:
-            raise ToolError("起步前未取得连续静止反馈")
+            self._fail("measuring_timeout", "起步前未取得连续静止反馈")
         if self.phase == "settling" and now-self.braked > 1.2:
-            raise ToolError("停止后未取得连续稳定反馈，请现场确认")
+            self._fail("settling_timeout", "停止后未取得连续稳定反馈，请现场确认")
         if self.phase == "driving":
             if now-self.started >= min(2.5, abs(self.target)/.06 + .7):
-                raise ToolError("双机定距超时，未自动补走")
-            if any(now-self.progress_at[r] > 1.0 for r in self.ids):
-                raise ToolError("至少一台未持续起步或已停滞，未自动补走")
+                self._fail("drive_timeout", "双机定距超时，未自动补走")
+            stalled = [r for r in self.ids if now-self.progress_at[r] > 1.0]
+            if stalled:
+                rid = stalled[0] if len(stalled) == 1 else None
+                if not any(self.best[r] for r in stalled):
+                    self._fail("no_movement", "未检测到持续起步，按停滞中止，未自动补走", rid)
+                self._fail("stalled", "起步后行程停滞，未自动补走", rid)
         # Never skip a fresh stop condition on one robot while the other
         # repeats a sample. Only the robot with new data can renew its timer.
-        poses = {r: tuple(poses[r]) for r in self.ids}
+        poses = {r: tuple(map(float, poses[r])) for r in self.ids}
         fresh = [r for r in self.ids if not self.stamps or stamps[r] > self.stamps[r]]
         if any(poses[r] != self.previous[r] for r in self.ids if r not in fresh):
-            raise ToolError("同一时间戳的双机位姿发生变化")
+            self._fail("conflicting_pose", "同一时间戳的双机位姿发生变化")
         if not fresh:
             return
         self.stamps = dict(stamps)
@@ -71,12 +102,14 @@ class PairTravel:
                 math.dist(poses[r][:2], self.previous[r][:2]) > .035 or
                 abs(math.remainder(poses[r][2]-self.previous[r][2], math.tau)) > math.radians(4)
                 for r in self.ids):
-            raise ToolError("定距移动期间位姿跳变")
+            self._fail("pose_jump", "定距移动期间位姿跳变")
         self.previous = poses
         if self.phase == "measuring":
             if self._stable(poses, now, .20, self.created):
                 self.origin = poses
-                self.measured = {r: dict(forward_m=0., left_m=0., yaw_deg=0.) for r in self.ids}
+                self.measured = {r: dict(forward_m=0., left_m=0., yaw_deg=0.,
+                                         peak_progress_m=0., rollback_m=0.) for r in self.ids}
+                self.progress_gap_m = 0.
                 self.stationary.clear()
                 self.started = now
                 self.progress_at = dict.fromkeys(self.ids, now)
@@ -88,11 +121,11 @@ class PairTravel:
         if self.phase == "driving" and any(
                 self.stamps[r] <= self.started and not self._still(poses[r], self.origin[r])
                 for r in fresh):
-            raise ToolError("起步前位姿已变化，定距移动已中止")
+            self._fail("moving_at_start", "起步前位姿已变化，定距移动已中止")
         yaw0 = self.origin[self.reference][2]
         c, s = math.cos(yaw0), math.sin(yaw0)
         progress = {}
-        off_course = False
+        lateral, heading_error = {}, {}
         for rid in self.ids:
             x, y, yaw = poses[rid]
             ox, oy, heading = self.origin[rid]
@@ -100,18 +133,32 @@ class PairTravel:
             forward = c*dx + s*dy
             left = -s*dx + c*dy
             turn = math.degrees(math.remainder(yaw-heading, math.tau))
-            off_course |= abs(left) > .03 or abs(turn) > 5
-            self.measured[rid] = dict(forward_m=round(forward, 4), left_m=round(left, 4),
-                                      yaw_deg=round(turn, 2))
+            lateral[rid], heading_error[rid] = abs(left), abs(turn)
+            # Target-directed progress is positive for both forward and reverse.
+            # Apply all limits to the unrounded values, even when the UI shows
+            # the same rounded displacement on opposite sides of a threshold.
             progress[rid] = forward if self.target > 0 else -forward
+            self.peak[rid] = max(self.peak[rid], progress[rid])
+            self.measured[rid] = dict(forward_m=round(forward, 4), left_m=round(left, 4),
+                                      yaw_deg=round(turn, 2), peak_progress_m=self.peak[rid],
+                                      rollback_m=self.peak[rid] - progress[rid])
         lead, tail = max(progress.values()), min(progress.values())
-        if off_course or lead-tail > .03 or any(self.peak[r]-progress[r] > .015 for r in self.ids):
-            raise ToolError("双机方向、侧偏或行程差超限，未自动补走")
+        self.progress_gap_m = lead - tail
+        for rid in self.ids:
+            if lateral[rid] > .03:
+                self._fail("lateral_drift", "双机横移侧偏超限（3 cm），未自动补走", rid)
+            if heading_error[rid] > 5:
+                self._fail("yaw_drift", "双机偏航超限（5°），未自动补走", rid)
+            if self.measured[rid]["rollback_m"] > .015:
+                if self.phase == "settling":
+                    self._fail("brake_rebound", "停车后里程计回弹超限（1.5 cm），未自动补走", rid)
+                self._fail("reversed", "行进方向反转，行程回落超限（1.5 cm），未自动补走", rid)
+        if self.progress_gap_m > .03:
+            self._fail("progress_gap", "双机行程差超限（3 cm），未自动补走")
         # An excessive coast cannot be erased by a later rebound into tolerance.
         if lead > abs(self.target) + .015:
-            raise ToolError("停止距离超限，至少一台里程计偏离目标超过 1.5 cm，未自动补走")
-        for rid in fresh:
-            self.peak[rid] = max(self.peak[rid], progress[rid])
+            self._fail("overshoot", "停止距离超限，至少一台里程计偏离目标超过 1.5 cm，未自动补走",
+                       max(progress, key=progress.get))
         if self.phase == "driving":
             for rid in fresh:
                 # An isolated odometry spike or a repeated sample is not sustained progress.
@@ -124,9 +171,14 @@ class PairTravel:
                 self.phase = "settling"
                 self.braked = now
         elif self.phase == "settling" and self._stable(poses, now, .4, self.braked):
-            if any(abs(value-abs(self.target)) > .015 for value in progress.values()):
-                raise ToolError("停止后至少一台里程计偏离目标超过 1.5 cm，未自动补走")
-            self.phase = "completed"
+            for rid, value in progress.items():
+                if abs(value-abs(self.target)) > .015:
+                    self._fail("settled_off_target", "停止后至少一台里程计偏离目标超过 1.5 cm，未自动补走", rid)
+            # Require real observations through the braking horizon on BOTH
+            # devices. Polling alone cannot exclude a delayed rebound.
+            earliest = self.braked + self.min_brake_observation_s
+            if now >= earliest and all(self.stamps[r] >= earliest for r in self.ids):
+                self.phase = "completed"
 
     @staticmethod
     def _still(pose, previous):
@@ -149,6 +201,9 @@ class PairTravel:
                 and all(self.stamps[r]-self.stable_stamps[r] >= interval for r in self.ids))
 
     def report(self, packets):
+        counts = {rid: n if type(n) is int and n >= 0 and _finite(n) else None
+                  for rid, n in packets.items() if rid in self.ids}
         return dict(phase=self.phase, target_m=self.target,
                     robots={rid: dict(v) for rid, v in self.measured.items()},
-                    drive_packets=dict(packets), reason=self.reason)
+                    drive_packets=counts, reason=self.reason, progress_gap_m=self.progress_gap_m,
+                    failure_code=self.failure_code, failure_robot_id=self.failure_robot_id)

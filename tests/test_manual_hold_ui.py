@@ -176,7 +176,7 @@ class ManualHoldUiTests(unittest.TestCase):
             return QDialog.DialogCode.Rejected
         with patch.object(FormationLayoutDialog, "exec", inspect):
             self.panel._tick_joystick()
-        self.assertEqual(requested_left, [.52])
+        self.assertEqual(requested_left, [52])
         self.assertFalse(self.panel._manual_hold_check.isChecked())
         until = time.monotonic() + 1
         while self.manager._manual_hold_state is not None and time.monotonic() < until:

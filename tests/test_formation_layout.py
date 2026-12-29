@@ -6,6 +6,7 @@ from formation_layout import (
     PRESET_GRID,
     PRESET_ROW,
     FormationSlot,
+    compact_approach,
     compact_commands,
     compact_path_ok,
     layout_clearance_ok,
@@ -15,6 +16,32 @@ from formation_layout import (
 
 
 class FormationLayoutTests(unittest.TestCase):
+    def test_small_adjustments_preserve_initial_demand_only_on_safe_axes(self):
+        leader = (0., 0., 0.)
+        for sign in (-1., 1.):
+            with self.subTest(side=sign):
+                current = (.01, sign*.66, 0.)
+                start, decayed = (0., sign*.055, 0.), (-.01, sign*.042, 0.)
+                result = compact_approach(decayed, start, leader, current,
+                                          (.0, sign*.715, 0.), straighten=False)
+                self.assertGreater(abs(result[1]), .042)
+                self.assertEqual(result[0], decayed[0])
+                self.assertLessEqual(math.hypot(*result[:2]), .055 + 1e-9)
+                for target in ((.01, sign*.60, 0.), (.07, sign*.75, 0.)):
+                    self.assertEqual(compact_approach(decayed, start, leader, current,
+                                                      target, straighten=False), decayed)
+
+                turned = compact_approach((0., 0., sign*.05), (0., 0., sign*.087), leader,
+                                          current, (.01, sign*.66, sign*math.radians(2.4)),
+                                          straighten=True)
+                self.assertEqual(turned, (0., 0., sign*.087))
+                slowed = compact_approach((0., 0., sign*.023), turned, leader,
+                                          current, (.01, sign*.66, sign*math.radians(1.1)),
+                                          straighten=True)
+                self.assertLess(abs(slowed[2]), .087)
+                self.assertEqual(compact_approach((0., 0., 0.), turned, leader,
+                                                  current, current, straighten=True), (0., 0., 0.))
+
     def test_close_rows_check_both_footprints_not_just_radial_distance(self):
         origin = FormationSlot(0., 0., 0.)
         for x, y, yaw, ok in (

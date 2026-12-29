@@ -244,6 +244,82 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(state["last_task"]["name"], "stop")
         self.assertTrue(all(not any(r.sticks()[-1].values()) for r in self.pair.robots))
 
+    def test_passive_sport_feedback_is_per_action_and_cannot_replace_lidar(self):
+        topic = RTC_TOPIC["LF_SPORT_MOD_STATE"]
+        leader, follower = self.pair.robots
+        seen = []
+        original = seen.append
+        leader.subscribe(topic, original)
+        self.start()
+        self.call("drive_hold", **self.args, forward_mps=-.06, left_mps=0., duration_ms=250)
+        for load in (44, 2, 40):
+            leader.subscriptions[topic]({"data": {
+                "mode": 1, "gait_type": 3, "velocity": [.03, .04, 0.],
+                "position": [65., 85., .3], "foot_force": [load, 40, 40, 40]}})
+            time.sleep(.01)
+        result = self.wait_task("drive_hold")["last_motion"]
+        self.assertEqual(len(seen), 3)
+        self.assertTrue(result["brake_submitted"])
+        self.assertGreaterEqual(result["after_release_s"], .65)
+        self.assertTrue(result["stationary_feedback"])
+        robot = result["robots"][leader.id]
+        self.assertEqual(robot["pose_topic"], RTC_TOPIC["ROBOTODOM"])
+        self.assertEqual(robot["sport"]["unload_reload_cycles"], [1, 0, 0, 0])
+        self.assertAlmostEqual(robot["sport"]["max_body_speed_mps"], .05)
+        self.assertIsNone(result["robots"][follower.id]["sport"]["unload_reload_cycles"])
+        self.assertLess(abs(robot["forward_m"]), .025)
+        self.assertIsNotNone(robot["at_release"])
+        self.call("drive_hold", **self.args, forward_mps=.06, left_mps=0., duration_ms=200)
+        next_motion = self.wait_task("drive_hold")["last_motion"]
+        self.assertEqual(next_motion["robots"][leader.id]["sport"]["samples"], 0)
+        self.assert_stopped()
+        self.assertIs(leader.subscriptions[topic], original)
+        self.assertNotIn(topic, follower.subscriptions)
+
+    def test_body_recoil_is_retained_separately_from_failed_travel_sample(self):
+        # Replay a possible between-poll rebound around the observed 4.14 cm
+        # right and 3.03 cm left peaks. All feet remain loaded in this model.
+        a, b = self.pair.robots
+        def replay(robot, peak, final):
+            def advance(now, dt):
+                callback = robot.subscriptions.get(RTC_TOPIC["LF_SPORT_MOD_STATE"])
+                if callback:
+                    callback({"data": {"mode": 1, "foot_force": [40, 41, 42, 39]}})
+                if robot._pressed is None:
+                    return
+                if robot._released is None:
+                    t = max(0., now - robot._pressed - .34)
+                    distance = min(peak, .051 * t * (1. if robot is a else .70))
+                else:
+                    t = now - robot._released
+                    # Include a brief 1.6 cm rollback, then allow the body
+                    # to settle. No reversal is requested by the controller.
+                    low = .025 if robot is a else final
+                    distance = (peak - (peak-low)*min(1., max(0., (t-.08)/.30))
+                                + (final-low)*min(1., max(0., (t-.48)/.10)))
+                robot.x = robot.origin[0] - distance
+            return advance
+
+        self.start()
+        with (patch.object(a, "_advance", replay(a, .0414, .0265)),
+              patch.object(b, "_advance", replay(b, .0303, .0218))):
+            self.call("drive_distance", **self.args, forward_m=-.05)
+            state = self.wait_task("drive_distance", "failed")
+            self.assert_stopped()
+        report, motion = state["travel"], state["last_motion"]
+        self.assertEqual(report["failure_code"], "brake_rebound")
+        self.assertEqual(report["failure_robot_id"], a.id)
+        self.assertGreater(report["robots"][a.id]["rollback_m"], .015)
+        self.assertTrue(motion["stationary_feedback"])
+        self.assertGreaterEqual(motion["after_release_s"], .65)
+        for robot, peak, final in ((a, .0414, .0265), (b, .0303, .0218)):
+            item = motion["robots"][robot.id]
+            self.assertAlmostEqual(item["peak"]["forward_m"], -peak, delta=.0015)
+            self.assertAlmostEqual(item["forward_m"], -final, delta=.0002)
+            self.assertEqual(item["sport"]["unload_reload_cycles"], [0, 0, 0, 0])
+            self.assertTrue(all(p["ly"] <= 0 for p in robot.sticks()))
+        self.assertEqual(self.call("fleet_status")["last_motion"], motion)
+
     def test_loss_of_avoidance_while_driving_retires_command(self):
         self.start()
         self.call("drive_distance", **self.args, forward_m=.10)
@@ -266,6 +342,22 @@ class SimulationTests(unittest.TestCase):
         for robot in self.pair.robots:
             self.assertAlmostEqual(robot.x - robot.origin[0], .10, delta=.015)
             self.assertGreater(state["travel"]["drive_packets"][robot.id], 20)
+        self.assert_stopped()
+
+    def test_distance_paces_the_leading_robot_without_accelerating_the_lagging_peer(self):
+        a, b = self.pair.robots
+        b.start_delay = .08
+        b.gain = .88
+        a.stop_delay = b.stop_delay = .14
+        self.start()
+        self.call("drive_distance", **self.args, forward_m=-.10)
+        state = self.wait_task("drive_distance")
+        for robot in (a, b):
+            self.assertAlmostEqual(robot.x-robot.origin[0], -.10, delta=.015)
+            self.assertTrue(all(p["ly"] <= 0 and math.hypot(p["lx"], p["ly"]) <= .100001
+                                for p in robot.sticks()))
+        self.assertTrue(any(-.095 < p["ly"] < 0. for p in a.sticks()))
+        self.assertLess(state["travel"]["progress_gap_m"], .012)
         self.assert_stopped()
 
     def test_formation_feedback_failure_preserves_command_outcome(self):
@@ -340,18 +432,47 @@ class SimulationTests(unittest.TestCase):
             self.assertEqual(robot.x, robot.origin[0])
         self.assert_stopped()
 
-    def test_tapered_side_step_stalls_in_dead_zone_before_overall_timeout(self):
+    def test_compact_motion_keeps_initial_input_above_the_observed_plateau(self):
+        follower = self.pair.follower
+        follower.heading = math.radians(5.1)
+        self.start()
+        # The observed plateaus can be reproduced with these synthetic
+        # thresholds. They are not assumed to be firmware constants.
+        follower.dead_zone = .11
+        self.call("straighten_pair", **self.args)
+        turned = self.wait_task("straighten_pair")["last_motion"]["robots"][follower.id]
+        self.assertLess(abs(math.degrees(follower.heading)), 1.5)
+        self.assertLessEqual(max(abs(p["rx"]) for p in follower.sticks()), math.radians(5.) / .45 + 1e-8)
+        self.assertTrue(all(p["lx"] == p["ly"] == 0. for p in follower.sticks()))
+        self.assertAlmostEqual(turned["peak"]["yaw_deg"], turned["yaw_deg"], delta=.1)
+        self.assertTrue(turned["stick"]["first"]["rx"] > .11)
+        self.assertFalse(turned["sport"]["samples"])
+        follower.dead_zone = .07
+        follower.start_delay = .65
+        offset = len(follower.sticks())
+        self.call("adjust_formation", **self.args, forward_m=-.038, left_m=.661, yaw_deg=0.)
+        moved = self.wait_task("adjust_formation")["last_motion"]
+        samples = follower.sticks()[offset:]
+        self.assertAlmostEqual(follower.y - follower.origin[1], .068, delta=.02)
+        self.assertTrue(all(p["lx"] <= 0. for p in samples))
+        magnitudes = [math.hypot(p["lx"], p["ly"]) for p in samples]
+        self.assertLessEqual(max(magnitudes), magnitudes[0] + 1e-7)
+        self.assertLessEqual(max(magnitudes), .10 + 1e-7)
+        self.assertEqual(moved["robots"][self.pair.leader.id]["packets"], 0)
+        self.assert_stopped()
+
+    def test_inward_step_still_tapers_and_stops_without_restarting(self):
         follower = self.pair.follower
         follower.heading = math.radians(2.82)
         follower.start_delay = .65
         follower.dead_zone = .05
         self.start()
-        self.call("adjust_formation", **self.args, forward_m=-.038, left_m=.663, yaw_deg=0.)
+        self.call("adjust_formation", **self.args, forward_m=-.038, left_m=.523, yaw_deg=0.)
         status = self.wait_task("adjust_formation", "failed", timeout=6)
         motion = status["last_motion"]
         self.assertIn("停滞", motion["message"])
         self.assertLess(motion["elapsed_s"], 4.)
-        self.assertTrue(.015 < motion["robots"][follower.id]["left_m"] < .05)
+        self.assertTrue(-.05 < motion["robots"][follower.id]["left_m"] < -.015)
         self.assertFalse(any(follower.sticks()[-1].values()))
         self.assert_stopped()
 
@@ -364,6 +485,32 @@ class SimulationTests(unittest.TestCase):
         self.assertGreater(self.pair.leader.x, 0.)
         self.assertLess(self.pair.leader.x, .045)
         self.assertEqual(self.pair.follower.x, self.pair.follower.origin[0])
+
+    def test_stop_during_post_failure_review_preserves_the_original_fault(self):
+        self.start()
+        for robot in self.pair.robots:
+            robot.gain = 0.
+        self.call("drive_distance", **self.args, forward_m=-.05)
+        failed = self.until(lambda s: s["travel"]["phase"] == "failed")
+        self.assertEqual(failed["last_task"]["status"], "pending")
+        self.assertTrue(failed["last_motion"]["brake_submitted"])
+        self.assert_stopped()
+        stopped = self.call("fleet_status")
+        self.assertEqual(stopped["travel"], failed["travel"])
+        self.assertEqual(stopped["last_motion"]["status"], "failed")
+        self.assertEqual(stopped["last_task"]["name"], "stop")
+
+    def test_stop_during_post_stall_review_keeps_the_formation_failure(self):
+        self.start()
+        self.pair.follower.gain = 0.
+        self.call("straighten_pair", **self.args)
+        state = self.until(lambda s: s["last_motion"]["brake_submitted"] is True)
+        self.assertEqual(state["hold"], "adjusting")
+        self.assertEqual(self.manager._manual_hold_state["formation_result"], "stalled")
+        self.assert_stopped()
+        motion = self.call("fleet_status")["last_motion"]
+        self.assertEqual(motion["status"], "failed")
+        self.assertIn("停滞", motion["message"])
 
     def test_feedback_loss_during_motion_stops_and_does_not_resume(self):
         self.start()

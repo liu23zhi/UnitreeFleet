@@ -1,5 +1,6 @@
 """Application side of MCP: real UI, isolated files, no live robot transport."""
 import json
+import logging
 import os
 import tempfile
 import time
@@ -23,7 +24,7 @@ from PyQt6.QtWidgets import (
 from test_relative_position_backend import _FakeRobot
 
 import fleet_mcp
-from backend import RTC_TOPIC, SPORT_CMD, STATUS_CONNECTED, ConfigManager, RobotInfo
+from backend import RTC_TOPIC, SPORT_CMD, STATUS_CONNECTED, ConfigManager, RobotInfo, _NoiseFilter
 from choreography import ChoreoEditorDialog, ChoreoLibraryDialog, ChoreoScript
 from dialogs import PresetEditorDialog
 from fleet_mcp import ToolError
@@ -86,6 +87,18 @@ class AppTests(unittest.TestCase):
         self.assertIn("B", self.window._sb_cmd_lbl.text())
         self.window.close()
         self.assertFalse(timer.isActive())
+
+    def test_file_log_excludes_signalling_payloads_even_during_playback(self):
+        def accepted(message):
+            return _NoiseFilter().filter(logging.makeLogRecord({"msg": message}))
+
+        for verbose in (False, True):
+            with patch.object(_NoiseFilter, "_VERBOSE", verbose):
+                self.assertFalse(accepted("Received SDP: sample"))
+                self.assertFalse(accepted("con_ing_12345 response: sample"))
+                self.assertFalse(accepted("con_notify response: sample"))
+                self.assertTrue(accepted("Data channel opened"))
+                self.assertTrue(accepted("队形停车复核未通过"))
 
     def test_activity_reaches_locked_and_manual_logs_and_file_logger(self):
         self.window.show()
@@ -154,7 +167,7 @@ class AppTests(unittest.TestCase):
         lines = self.window._log_panel._log_edit.toPlainText()
         self.assertIn("双机校准已提交 · 基准 A / 跟随 B", lines)
         self.assertIn("双机校准完成", lines)
-        self.assertIn("两轮差 0.010 m", lines)
+        self.assertIn("两轮差 1.0 cm", lines)
         self.assertIn("start_hold 失败 · 缺少位姿反馈", lines)
         self.assertIn("drive_hold · 限时平移已取消", lines)
         self.assertIn("stop · 已请求停止", lines)

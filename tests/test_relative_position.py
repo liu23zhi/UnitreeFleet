@@ -6,10 +6,27 @@ from relative_position import (
     formation_safe_target,
     formation_velocity,
     ground_marker_to_map_pose,
+    pair_translation_velocities,
 )
 
 
 class RelativePositionTests(unittest.TestCase):
+    def test_pair_translation_holds_departure_axis_and_only_slows_the_leader(self):
+        for direction in (-1, 1):
+            for ahead in ("a", "b"):
+                with self.subTest(direction=direction, ahead=ahead):
+                    heading = math.pi / 2
+                    origins = {"a": (3., 5., heading), "b": (2.34, 5.1, heading+.06)}
+                    poses = {rid: (x, y+direction*(.0414 if rid == ahead else .0268), yaw-.03)
+                             for rid, (x, y, yaw) in origins.items()}
+                    speeds = pair_translation_velocities(poses, origins, "a", direction*.06)
+                    for rid, (vx, vy, turn) in speeds.items():
+                        yaw = poses[rid][2]
+                        self.assertEqual(turn, 0.)
+                        self.assertAlmostEqual(vx*math.cos(yaw) - vy*math.sin(yaw), 0.)
+                        actual = (vx*math.sin(yaw) + vy*math.cos(yaw)) * direction
+                        self.assertAlmostEqual(actual, .045 if rid == ahead else .06)
+
     def test_manual_markers_are_normalized_to_the_reference_ground_frame(self):
         markers = {
             "reference": (1.0, 2.0, 0.1, math.pi / 4),

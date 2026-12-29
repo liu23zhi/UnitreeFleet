@@ -75,6 +75,36 @@ def compact_path_ok(reference, current, target):
     return bool(side and side == row_side(reference, target))
 
 
+def compact_approach(command, initial, reference, current, target, *, straighten):
+    """Sustain a small initial request only for in-place yaw or outward travel.
+
+    On Go2 a decaying stick can turn into a static lean well before the goal.
+    Retain at most the initial magnitude, taper within 0.30 s of the target,
+    and leave the ordinary stop band and predictive clearance check in charge.
+    """
+    vx, vy, turn = command
+    if straighten:
+        if turn * initial[2] > 0:
+            remaining = abs(math.remainder(target[2] - current[2], math.tau))
+            turn = math.copysign(min(abs(initial[2]), remaining / .30), turn)
+        return 0., 0., turn
+
+    # Never boost an inward, mixed or reversing correction. In particular
+    # let the existing controller slow down when approaching the 40 cm limit.
+    if initial[2] or vy * initial[1] <= 0:
+        return command
+    c, s = math.cos(reference[2]), math.sin(reference[2])
+    dx, dy = target[0] - current[0], target[1] - current[1]
+    left = c * dy - s * dx
+    side = row_side(reference, current, reserve_m=_ROW_RESERVE_M)
+    if abs(c * dx + s * dy) > .02 or side * left <= 0 or side * vy <= 0:
+        return command
+    # Do not magnify the forward component or exceed the initial vector norm.
+    available = math.sqrt(max(0., initial[0] ** 2 + initial[1] ** 2 - vx ** 2))
+    lateral = min(abs(initial[1]), available, abs(left) / .30)
+    return vx, math.copysign(lateral, vy), turn
+
+
 def compact_commands(poses, commands):
     """Limit both robots together and check the next motion before any write.
 

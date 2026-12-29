@@ -23,6 +23,7 @@ from backend import (
 from fleet_mcp import SERVER_VERSION, ToolError, validate
 from formation_layout import (DEFAULT_SPACING_M, MIN_CENTER_CLEARANCE_M, FormationSlot,
                               compact_path_ok, row_side, slot_pose)
+from go2_step_observation import StepObservation
 from i18n import tr
 from lidar_mapping import PointCloudMap, estimate_planar_preview, transform_points
 from pair_travel import PairTravel
@@ -31,6 +32,12 @@ from relative_position import estimate_ground_pose
 
 _FORMATIONS = {"adjust_formation", "straighten_pair"}
 _MOTIONS = _FORMATIONS | {"drive_hold", "drive_distance"}
+_MIN_BRAKE_OBSERVATION_S = .65
+_FORMATION_FAILURES = {
+    "timeout": "调整超时，未确认到位",
+    "stalled": "调整停滞，未确认到位",
+    "clearance": "设备间距过近，已停止调整",
+}
 
 
 def _hold_failure(state):
@@ -42,6 +49,7 @@ def _hold_failure(state):
         "保持移动指令未能提交，已停止整组移动。", "MCP 移动要求所有设备的避障均已确认开启。",
         "近距横排预计净空不足，已停止整组移动。", "近距横排间距、朝向或所在侧不符，已停止整组移动。",
         "停车后队形仍有变化，请核对实际站位。", "停车指令未完整提交，请现场确认设备状态。",
+        "停车后站位未稳定，未更新保持基准。",
         "摆正时设备间距不足或发生平移，已停止整组移动。",
     ):
         if error == tr(message):
@@ -62,27 +70,76 @@ class _MotionObservation:
         self.transforms = dict(state["calibration"][1])
         self.origin = {rid: self._pose(rid) for rid in state["robot_ids"]}
         self.stamps = dict(state["pose_times"])
+        self.heading = self.origin[state["reference_id"]][2]
+        self.steps = {rid: StepObservation() for rid in self.origin}
+        self.peaks = {}
+        self.sticks = {}
+        self.release = {}
+        self.released_at = self.brake_submitted = None
+        self.stable = {}
 
     def _pose(self, rid):
         return estimate_ground_pose(self.transforms[rid], (0., 0., 0.), self.state["latest_poses"][rid])
 
+    def _delta(self, rid, pose):
+        origin = self.origin[rid]
+        delta = _relative_slot(origin, self.heading, pose, self.heading)
+        return dict(forward_m=round(delta.forward_m, 4), left_m=round(delta.left_m, 4),
+                    yaw_deg=round(math.degrees(math.remainder(pose[2] - origin[2], math.tau)), 2))
+
+    def record_pose(self, rid, raw, stamp):
+        # Backend samples, independent of client polling and Qt timer latency.
+        if stamp <= self.started:
+            return
+        try:
+            pose = estimate_ground_pose(self.transforms[rid], (0., 0., 0.), raw)
+            sample = self._delta(rid, pose)
+        except (LookupError, ValueError, TypeError, ArithmeticError):
+            return
+        previous = self.peaks.get(rid, sample)
+        self.peaks[rid] = {k: max(previous[k], v, key=abs) for k, v in sample.items()}
+        if self.released_at is not None and stamp > self.released_at:
+            start, last, anchor = self.stable.get(rid, (stamp, stamp, pose))
+            if (stamp - last > .20 or math.dist(anchor[:2], pose[:2]) > .003
+                    or abs(math.remainder(pose[2] - anchor[2], math.tau)) > math.radians(.35)):
+                start, anchor = stamp, pose
+            self.stable[rid] = start, stamp, anchor
+
+    def record_stick(self, rid, payload):
+        axes = {key: round(payload[key], 4) for key in ("lx", "ly", "rx")}
+        first = self.sticks.get(rid, {}).get("first", axes)
+        self.sticks[rid] = dict(first=first, last=axes)
+
+    def record_release(self, when, submitted):
+        self.released_at, self.brake_submitted = when, submitted
+        self.stable.clear()
+        for rid in self.origin:
+            try:
+                self.release[rid] = self._delta(rid, self._pose(rid))
+            except (LookupError, ValueError, TypeError, ArithmeticError):
+                self.release[rid] = None
+
+    def stationary_feedback(self, now):
+        return self.brake_submitted is True and all(
+            rid in self.stable and self.stable[rid][1] - self.stable[rid][0] >= .40
+            and 0 <= now - self.stable[rid][1] <= .15 for rid in self.origin)
+
     def report(self, status, message):
         state = self.state
         now = time.monotonic()
-        heading = self.origin[state["reference_id"]][2]
         changes = {}
-        for rid, origin in self.origin.items():
+        for rid in self.origin:
             # A missing/malformed sample during teardown must never block stop
             # or turn an unknown displacement into a measured zero.
             item = dict(packets=state[self.packet_key][rid] - self.counts[rid],
                         feedback_updated=False, pose_age_s=None,
-                        forward_m=None, left_m=None, yaw_deg=None)
+                        forward_m=None, left_m=None, yaw_deg=None,
+                        pose_topic=state["selected_topics"].get(rid),
+                        peak=self.peaks.get(rid), at_release=self.release.get(rid),
+                        stick=self.sticks.get(rid), sport=self.steps[rid].report(now))
             try:
                 stamp = state["pose_times"][rid]
-                pose = self._pose(rid)
-                delta = _relative_slot(origin, heading, pose, heading)
-                item.update(forward_m=round(delta.forward_m, 4), left_m=round(delta.left_m, 4),
-                            yaw_deg=round(math.degrees(math.remainder(pose[2] - origin[2], math.tau)), 2),
+                item.update(**self._delta(rid, self._pose(rid)),
                             pose_age_s=round(max(0., now-stamp), 3),
                             feedback_updated=stamp > self.stamps[rid])
             except (LookupError, ValueError, TypeError, ArithmeticError):
@@ -90,6 +147,9 @@ class _MotionObservation:
             changes[rid] = item
         return dict(motion_id=self.number, name=self.name, status=status, message=message,
                     reference_id=state["reference_id"], elapsed_s=round(now-self.started, 3),
+                    brake_submitted=self.brake_submitted,
+                    after_release_s=round(now-self.released_at, 3) if self.released_at else None,
+                    stationary_feedback=self.stationary_feedback(now),
                     robots=changes)
 
 
@@ -124,8 +184,15 @@ def _slot_difference(a, b):
             abs(math.remainder(a.yaw_deg - b.yaw_deg, 360)))
 
 
+# A soft acquisition target only. A sparse view can still pass the ordinary
+# reciprocal solver at the deadline, even with fewer than 60 raised XY cells.
+_CALIBRATION_EARLY_CELLS = 60
+
+
 async def _calibrate(manager, pair, tickets, follower_side=None, capture_ms=None):
     """Use two disjoint stationary windows and the unattended, reciprocal solver only."""
+    from lidar_mapping import recent_raised_cell_count
+
     reference, follower = pair
     frames = {}
     # A 4.5s capture delivered just 518–567 additions on one of the two
@@ -139,11 +206,15 @@ async def _calibrate(manager, pair, tickets, follower_side=None, capture_ms=None
         start = time.monotonic()
         samples = []
         unstable = False
+        finalizing = False
+        max_shift = max_angle = 0.
         initial_count = 0
         gaps = 0
 
         def collect(points, meta):
-            nonlocal unstable, initial_count, cloud, gaps
+            nonlocal unstable, initial_count, cloud, gaps, max_shift, max_angle
+            if unstable or finalizing:
+                return
             received = meta.received_monotonic
             capture = meta.captured_monotonic if meta.captured_monotonic is not None else received
             if (meta.connection is not tickets[rid].connection
@@ -153,15 +224,16 @@ async def _calibrate(manager, pair, tickets, follower_side=None, capture_ms=None
                     or (samples and capture <= samples[-1][0])
                     or meta.robot_center is None or meta.pose is None):
                 return
-            center, yaw = meta.robot_center, meta.pose[3]
+            center, yaw = tuple(meta.robot_center), meta.pose[3]
             if not all(math.isfinite(v) for v in (*center, yaw)):
                 return
             # Odometry axes can drift between windows. Detect transient motion
             # within this window, then compare the two independent body-frame fits.
+            if samples:
+                max_shift = max(max_shift, math.dist(center[:2], samples[0][1][:2]))
+                max_angle = max(max_angle, abs(math.remainder(yaw - samples[0][2], math.tau)))
             if (frames.setdefault(rid, meta.frame_id) != meta.frame_id
-                    or (samples and (math.dist(center[:2], samples[0][1][:2]) > .02
-                                     or abs(math.remainder(yaw - samples[0][2], math.tau))
-                                     > math.radians(1.5)))):
+                    or max_shift > .02 or max_angle > math.radians(1.5)):
                 unstable = True
                 return
             # Check for a jump before rebaselining. Points acquired during a
@@ -170,6 +242,7 @@ async def _calibrate(manager, pair, tickets, follower_side=None, capture_ms=None
                 gaps += 1
                 samples.clear()
                 cloud = PointCloudMap.full_resolution()
+                max_shift = max_angle = 0.
             cloud.add_frame(points)
             if not samples:
                 initial_count = cloud.point_count
@@ -181,19 +254,37 @@ async def _calibrate(manager, pair, tickets, follower_side=None, capture_ms=None
             raise ToolError(f"{stage}：点云订阅失败，未采到有效帧") from None
         try:
             deadline = time.monotonic() + capture_s
+            checked = points = None
+            cells = 0
             while True:
+                now = time.monotonic()
                 additions = cloud.point_count - initial_count
+                can_finish = (capture_ms is None and len(samples) >= _AUTO_CORRECTION_MIN_FRAMES
+                              and additions >= _AUTO_CORRECTION_MIN_POINTS)
+                finalizing = unstable or now >= deadline or not manager.motion_context_current(tickets)
+                if not finalizing and not can_finish:
+                    await asyncio.sleep(.05)
+                    continue
+                # Recount only on a new sample. A callback may invalidate the
+                # snapshot during the worker's projection, including a gap reset.
+                snapshot = (gaps, len(samples))
+                if samples and checked != snapshot:
+                    points = cloud.recent_points()
+                    cells = await asyncio.to_thread(recent_raised_cell_count, points, samples[-1][1])
+                    if snapshot != (gaps, len(samples)):
+                        continue
+                    checked = snapshot
+                yaw_deg = math.degrees(max_angle)
                 summary = f"{stage}（有效 {len(samples)} 帧，新增 {additions} 点）"
                 if gaps:
                     summary += f"（断流后重采 {gaps} 次）"
+                summary += f"（离地格 {cells}，最大中心漂移 {max_shift:.4f} m，最大偏航变化 {yaw_deg:.3f}°）"
                 if unstable:
                     raise ToolError(summary + "：采集时设备移动或坐标系已变化")
                 if not manager.motion_context_current(tickets):
                     raise ToolError(summary + "：设备或控制任务已变化")
                 now = time.monotonic()
-                # Let sparse views accumulate for the whole capture budget.
-                # The solver requires at least 30 raised cells and checks coverage.
-                enough = ((capture_ms is None and additions >= _AUTO_CORRECTION_MIN_POINTS)
+                enough = ((can_finish and cells >= _CALIBRATION_EARLY_CELLS)
                           or (now >= deadline and additions >= 30))
                 if len(samples) >= _AUTO_CORRECTION_MIN_FRAMES and enough:
                     if now - samples[-1][0] > _LIDAR_POSE_MAX_AGE_S:
@@ -201,8 +292,10 @@ async def _calibrate(manager, pair, tickets, follower_side=None, capture_ms=None
                     _, center, yaw = samples[-1]
                     measurements.append(dict(window=window, role="reference" if rid == reference else "follower",
                                              valid_frames=len(samples), new_points=additions, gaps=gaps,
+                                             raised_cells=cells, max_center_shift_m=round(max_shift, 5),
+                                             max_yaw_delta_deg=round(yaw_deg, 4),
                                              span_s=round(samples[-1][0] - samples[0][0], 3)))
-                    return cloud.recent_points(), center, yaw, summary
+                    return points, center, yaw, summary
                 if now >= deadline:
                     raise ToolError(summary + "：缺少带有效朝向的稳定新增点云")
                 await asyncio.sleep(.05)
@@ -248,6 +341,25 @@ async def _calibrate(manager, pair, tickets, follower_side=None, capture_ms=None
     return {reference: (0., 0., 0., 0.), follower: pose}, frames, report
 
 
+async def _observe_release(manager, state):
+    """Read only after braking. Never delay withdrawal, takeover or cancellation."""
+    holder = state.get("mcp_observer", {})
+    watch = holder.get("current")
+    if not watch or not watch.brake_submitted:
+        return False
+    while (holder.get("current") is watch and manager._manual_hold_state is state
+           and not state.get("hold_error") and not state.get("input") and not state.get("moving")
+           and not state.get("formation_spec") and not state.get("pose_gap")
+           and manager.motion_context_current(state["motion_tickets"])):
+        now = time.monotonic()
+        if now - watch.released_at > 1.6:
+            break
+        if now - watch.released_at >= _MIN_BRAKE_OBSERVATION_S and watch.stationary_feedback(now):
+            return True
+        await asyncio.sleep(.025)
+    return False
+
+
 async def _drive(manager, state, axes, deadline):
     """Even if the GUI stalls, stop renewing input at the original deadline."""
     ids = tuple(state["robot_ids"])
@@ -269,6 +381,8 @@ async def _drive(manager, state, axes, deadline):
         raise ToolError("停车指令未完整提交，请现场确认设备状态。")
     if any(state["drive_packets"][r] <= initial[r] for r in ids):
         raise ToolError("限时窗口内未向两机完整提交移动指令，未自动重发")
+    if not await _observe_release(manager, state):
+        raise ToolError("限时输入已结束，未取得稳定的双机停车反馈")
 
 
 async def _drive_distance(manager, state, travel, publish):
@@ -302,7 +416,8 @@ async def _drive_distance(manager, state, travel, publish):
                 if now-travel.started > .25 and not all(counts().values()):
                     raise ToolError("未向两机完整提交移动指令")
                 active = True
-                await manager._update_manual_hold_input(ids, axes, now, state, tickets)
+                await manager._update_manual_hold_input(ids, axes, now, state, tickets,
+                                                        distance_origin=travel.origin)
             elif active:
                 released = await release()
                 active = False
@@ -313,7 +428,7 @@ async def _drive_distance(manager, state, travel, publish):
             publish(travel.report(counts()))
             if travel.phase != "completed":
                 await asyncio.sleep(.025)
-        return "，".join(f"{rid} {travel.measured[rid]['forward_m']:.3f} m" for rid in ids)
+        return "，".join(f"{rid} {travel.measured[rid]['forward_m'] * 100:.1f} cm" for rid in ids)
     except asyncio.CancelledError:
         travel.phase, travel.reason = "cancelled", "已取消"
         raise
@@ -325,6 +440,10 @@ async def _drive_distance(manager, state, travel, publish):
         if active:
             await release()
         publish(travel.report(counts()))
+        # The failed travel report preserves the sample that triggered the
+        # stop. last_motion separately observes the body's subsequent recoil.
+        if travel.phase == "failed" and not travel.cancelled:
+            await _observe_release(manager, state)
 
 
 class FleetControl:
@@ -379,6 +498,7 @@ class FleetControl:
         if name in _MOTIONS and self._observation is not None:
             self.last_task["motion_id"] = self._observation.number
             if status != "pending":
+                self._observation.state["mcp_observer"].pop("current", None)
                 self._last_motion = self._observation.report(status, message)
                 self._observation = None
                 if name == "drive_hold" and status == "ok":
@@ -394,6 +514,8 @@ class FleetControl:
         if self._on_task and status not in ("pending", "requested"):
             report = (self._last_calibration[2] if name == "calibrate_pair" and status == "ok"
                       and self._last_calibration else None)
+            if name in _MOTIONS and "motion_id" in self.last_task:
+                report = self._last_motion
             self._on_task(name, status, message, report)
         return self.last_task
 
@@ -403,7 +525,13 @@ class FleetControl:
         return self._record(name, "pending")
 
     def _submit_motion(self, observation, operation):
-        job = self.manager._submit(operation)
+        holder = observation.state["mcp_observer"]
+        holder["current"] = observation
+        try:
+            job = self.manager._submit(operation)
+        except Exception:
+            holder.pop("current", None)
+            raise
         self._motion_number = observation.number
         self._observation = observation
         return self._watch(observation.name, job)
@@ -479,9 +607,8 @@ class FleetControl:
                 if self.manager._manual_hold_state is state and state["formation_spec"] is not None:
                     return
                 if state["formation_result"] != "aligned":
-                    raise ToolError({"timeout": "调整超时，未确认到位", "stalled": "调整停滞，未确认到位",
-                                     "clearance": "设备间距过近，已停止调整"}.get(
-                                         state["formation_result"], "排布未完成，请检查设备和站位"))
+                    raise ToolError(_FORMATION_FAILURES.get(
+                        state["formation_result"], "排布未完成，请检查设备和站位"))
             self._record(name, "ok", result if name == "drive_distance" else "")
         except Exception as exc:
             message = str(exc) if isinstance(exc, ToolError) else "任务失败，请检查应用日志"
@@ -503,21 +630,30 @@ class FleetControl:
         if self.job is not None:
             if self.calibration:
                 self._calibration_error = "校准已取消，MCP 已停用旧校准，请重新校准"
-            failed = self._observation is not None and self._observation.state.get("hold_error")
-            if self.last_task["name"] == "drive_distance" and not self.job.done():
+            name = self.last_task["name"]
+            failure = None
+            if self._observation is not None:
+                state = self._observation.state
+                if state.get("hold_error"):
+                    failure = _hold_failure(state)
+                elif name in _FORMATIONS and self.job.done() and state.get("formation_spec") is not None:
+                    failure = _FORMATION_FAILURES.get(state.get("formation_result"))
+            if name == "drive_distance" and not self.job.done():
                 # Stop may revoke the hold before asyncio delivers cancellation.
-                # A late packet-count snapshot must not replace this disposition.
+                # A stop during read-only review must preserve an earlier fault.
                 self._travel_run.cancelled = True
-                if failed:
+                if self._travel_report["phase"] == "failed":
+                    failure = failure or self._travel_report["reason"]
                     self._travel_run = None
-                    self._travel_report = dict(self._travel_report, phase="failed",
-                                               reason=_hold_failure(self._observation.state))
+                elif failure:
+                    self._travel_run = None
+                    self._travel_report = dict(self._travel_report, phase="failed", reason=failure)
                 else:
                     self._travel_report = dict(self._travel_report, phase="cancelled", reason="已取消")
-            if failed:
-                self._record(self.last_task["name"], "failed", _hold_failure(self._observation.state))
+            if failure:
+                self._record(name, "failed", failure)
             else:
-                self._record(self.last_task["name"], "cancelled")
+                self._record(name, "cancelled")
             self.job.cancel()
             self.job = self.calibration = None
             self.timer.stop()
@@ -708,7 +844,8 @@ class FleetControl:
         except (LookupError, ValueError, TypeError, ArithmeticError):
             raise ToolError("未取得有效的双机起始位姿") from None
         if name == "drive_distance":
-            travel = PairTravel(state["robot_ids"], ref, args["forward_m"], time.monotonic())
+            travel = PairTravel(state["robot_ids"], ref, args["forward_m"], time.monotonic(),
+                                min_brake_observation_s=_MIN_BRAKE_OBSERVATION_S)
             self._travel_run = travel
             motion_id = observation.number
 

@@ -19,14 +19,20 @@ from formation_layout import (
     PRESET_GRID,
     PRESET_ROW,
     FormationSlot,
+    compact_path_ok,
     layout_clearance_ok,
     normalize_slots,
     preset_slots,
+    slot_pose,
 )
 from i18n import tr
 
 logger = logging.getLogger("unitree.ui")
 
+_CM_PER_M = 100
+_MIN_ROW_CM = round(MIN_CENTER_CLEARANCE_M * _CM_PER_M)
+_DEFAULT_CM = round(DEFAULT_SPACING_M * _CM_PER_M)
+_MAX_OFFSET_CM = round(MAX_LAYOUT_OFFSET_M * _CM_PER_M)
 
 _PRESET_LABELS = (
     (PRESET_ROW, "横排（左右）"),
@@ -139,8 +145,8 @@ class FormationPreview(QWidget):
         painter.drawLine(point(0.0, 0.0), point(extent, 0.0))
         painter.drawLine(point(0.0, 0.0), point(0.0, extent))
         painter.setPen(QColor("#89b4fa"))
-        painter.drawText(point(extent, 0.0) + QPointF(4, 4), tr("前"))
-        painter.drawText(point(0.0, extent) + QPointF(4, 4), tr("左"))
+        painter.drawText(point(extent, 0.0) + QPointF(4, -3), tr("前"))
+        painter.drawText(point(0.0, extent) + QPointF(4, -4), tr("左"))
 
         markers = []
         for rid, slot in self._slots.items():
@@ -210,24 +216,22 @@ class FormationLayoutDialog(QDialog):
         self._preset_combo = QComboBox()
         for value, label in _PRESET_LABELS:
             self._preset_combo.addItem(tr(label), value)
-        self._row_spacing = DEFAULT_SPACING_M
+        self._row_spacing_cm = _DEFAULT_CM
         if self._starting_slots and len(self._ids) == 2:
             other = next(slot for rid, slot in self._starting_slots.items() if rid != reference_id)
             if abs(other.forward_m) > abs(other.left_m):
                 self._preset_combo.setCurrentIndex(self._preset_combo.findData(PRESET_COLUMN))
             else:
                 # Round outward to the editor's centimetre precision.
-                self._row_spacing = max(MIN_CENTER_CLEARANCE_M,
-                                        math.ceil(abs(other.left_m) * 100 - 1e-9) / 100)
+                self._row_spacing_cm = max(_MIN_ROW_CM, math.ceil(abs(other.left_m) * _CM_PER_M - 1e-9))
         self._preset_combo.currentIndexChanged.connect(self._sync_preset_controls)
         controls.addWidget(self._preset_combo)
         controls.addWidget(QLabel(tr("间距")))
-        self._spacing_spin = QDoubleSpinBox()
-        self._spacing_spin.setRange(MIN_CENTER_CLEARANCE_M, max(3.00, self._row_spacing))
-        self._spacing_spin.setDecimals(2)
-        self._spacing_spin.setSingleStep(0.05)
-        self._spacing_spin.setValue(self._row_spacing)
-        self._spacing_spin.setSuffix(" m")
+        self._spacing_spin = QSpinBox()
+        self._spacing_spin.setRange(_MIN_ROW_CM, max(300, self._row_spacing_cm))
+        self._spacing_spin.setSingleStep(5)
+        self._spacing_spin.setValue(self._row_spacing_cm)
+        self._spacing_spin.setSuffix(" cm")
         controls.addWidget(self._spacing_spin)
         self._columns_spin = QSpinBox()
         self._columns_spin.setRange(1, max(1, len(self._ids)))
@@ -246,7 +250,7 @@ class FormationLayoutDialog(QDialog):
 
         grid = QGridLayout()
         for column, text in enumerate((
-                tr("设备"), tr("前进/后退 (m)"), tr("左移/右移 (m)"), tr("朝向 (°)"))):
+                tr("设备"), tr("前进/后退 (cm)"), tr("左移/右移 (cm)"), tr("朝向 (°)"))):
             grid.addWidget(QLabel(text), 0, column)
         for row, rid in enumerate(self._ids, start=1):
             name = self._names.get(rid, rid)
@@ -255,13 +259,13 @@ class FormationLayoutDialog(QDialog):
             grid.addWidget(QLabel(name), row, 0)
             boxes = []
             for column in range(1, 4):
-                spin = QDoubleSpinBox()
                 if column in (1, 2):
-                    spin.setRange(-MAX_LAYOUT_OFFSET_M, MAX_LAYOUT_OFFSET_M)
-                    spin.setDecimals(2)
-                    spin.setSingleStep(0.10)
-                    spin.setSuffix(" m")
+                    spin = QSpinBox()
+                    spin.setRange(-_MAX_OFFSET_CM, _MAX_OFFSET_CM)
+                    spin.setSingleStep(10)
+                    spin.setSuffix(" cm")
                 else:
+                    spin = QDoubleSpinBox()
                     spin.setRange(-180.0, 180.0)
                     spin.setDecimals(1)
                     spin.setSingleStep(5.0)
@@ -275,9 +279,14 @@ class FormationLayoutDialog(QDialog):
         grid.setColumnStretch(0, 1)
         root.addLayout(grid)
 
+        self._path_warning = QLabel()
+        self._path_warning.setWordWrap(True)
+        self._path_warning.setStyleSheet("color:#fab387;")
+        root.addWidget(self._path_warning)
+
         note = QLabel(tr(
             "正数表示基准前方或左方。双机横排默认沿用当前横向间距，"
-            "仅两台同向并排时中心距最小 0.40 m，其他队形至少 0.80 m。调整时不会自动关闭避障。"
+            "仅两台同向并排时中心距最小 40 cm，其他队形至少 80 cm。调整时不会自动关闭避障。"
             "请核对目标和沿途空间，可用「停止移动」或取消保持来中断。"
         ))
         note.setWordWrap(True)
@@ -293,6 +302,7 @@ class FormationLayoutDialog(QDialog):
         cancel.clicked.connect(self.reject)
         buttons.addWidget(cancel)
         self._apply_btn = QPushButton(tr("按队形自动调整"))
+        self._apply_btn.setStyleSheet("QPushButton:disabled {color:#7f849c; background:#232634;}")
         self._apply_btn.setDefault(True)
         self._apply_btn.clicked.connect(self._accept_layout)
         buttons.addWidget(self._apply_btn)
@@ -308,20 +318,20 @@ class FormationLayoutDialog(QDialog):
         self._columns_spin.setVisible(is_grid)
         single_row = len(self._ids) == 2 and (
             preset == PRESET_ROW or (is_grid and self._columns_spin.value() == 2))
-        if single_row and self._spacing_spin.minimum() != MIN_CENTER_CLEARANCE_M:
-            self._spacing_spin.setMinimum(MIN_CENTER_CLEARANCE_M)
-            self._spacing_spin.setValue(self._row_spacing)
-        elif not single_row and self._spacing_spin.minimum() != DEFAULT_SPACING_M:
-            self._row_spacing = self._spacing_spin.value()
-            self._spacing_spin.setMinimum(DEFAULT_SPACING_M)
+        if single_row and self._spacing_spin.minimum() != _MIN_ROW_CM:
+            self._spacing_spin.setMinimum(_MIN_ROW_CM)
+            self._spacing_spin.setValue(self._row_spacing_cm)
+        elif not single_row and self._spacing_spin.minimum() != _DEFAULT_CM:
+            self._row_spacing_cm = self._spacing_spin.value()
+            self._spacing_spin.setMinimum(_DEFAULT_CM)
 
     def _apply_preset(self):
         slots = preset_slots(
             self._ids, self._reference_id, self._preset_combo.currentData(),
-            self._spacing_spin.value(), columns=self._columns_spin.value(),
+            self._spacing_spin.value() / _CM_PER_M, columns=self._columns_spin.value(),
             current_slots=self._starting_slots)
         logger.info(
-            "队形对话框应用预设 preset=%s reference=%s spacing=%.2f columns=%s "
+            "队形对话框应用预设 preset=%s reference=%s spacing_cm=%d columns=%s "
             "starting_slots=%r slots=%r",
             self._preset_combo.currentData(), self._reference_id,
             self._spacing_spin.value(), self._columns_spin.value(),
@@ -332,8 +342,8 @@ class FormationLayoutDialog(QDialog):
         self._updating = True
         try:
             for rid, slot in slots.items():
-                self._forward_boxes[rid].setValue(slot.forward_m)
-                self._left_boxes[rid].setValue(slot.left_m)
+                self._forward_boxes[rid].setValue(round(slot.forward_m * _CM_PER_M))
+                self._left_boxes[rid].setValue(round(slot.left_m * _CM_PER_M))
                 self._yaw_boxes[rid].setValue(slot.yaw_deg)
         finally:
             self._updating = False
@@ -346,8 +356,8 @@ class FormationLayoutDialog(QDialog):
                 slots[rid] = FormationSlot(0.0, 0.0, 0.0)
             else:
                 slots[rid] = FormationSlot(
-                    self._forward_boxes[rid].value(),
-                    self._left_boxes[rid].value(),
+                    self._forward_boxes[rid].value() / _CM_PER_M,
+                    self._left_boxes[rid].value() / _CM_PER_M,
                     self._yaw_boxes[rid].value(),
                 )
         return slots
@@ -355,15 +365,35 @@ class FormationLayoutDialog(QDialog):
     def _on_values_changed(self, *_args):
         if self._updating:
             return
-        self._preview.set_slots(self._current_slots(), self._names, self._reference_id)
+        slots = self._current_slots()
+        self._preview.set_slots(slots, self._names, self._reference_id)
+        warning = self._layout_warning(slots)
+        self._path_warning.setText(warning)
+        self._path_warning.setVisible(bool(warning))
+        self._apply_btn.setEnabled(not warning)
+
+    def _layout_warning(self, slots):
+        if not layout_clearance_ok(slots):
+            return tr("目标间距或朝向不合适。仅两台同向并排时中心距最小 40 cm，"
+                      "其他队形至少 80 cm，请增大间距或调整朝向。")
+        if self._starting_slots and len(self._ids) == 2:
+            follower = next(rid for rid in self._ids if rid != self._reference_id)
+            start = slot_pose(self._starting_slots[follower])
+            target = slot_pose(slots[follower])
+            distance = math.hypot(*start[:2])
+            if (min(distance, math.hypot(*target[:2])) < DEFAULT_SPACING_M
+                    and not compact_path_ok((0., 0., 0.), start, target)):
+                return tr("当前中心距约 {distance:.1f} cm，跟随机到目标的直线距离约 {travel:.1f} cm。"
+                          "近距只能在同侧横排调整，且需预留转向和停车空间。请重新选择目标。",
+                          distance=distance * _CM_PER_M, travel=math.dist(start[:2], target[:2]) * _CM_PER_M)
+        return ""
 
     def _accept_layout(self):
         try:
             slots = normalize_slots(
                 self._ids, self._reference_id, self._current_slots())
-            if not layout_clearance_ok(slots):
-                raise ValueError(tr("目标间距或朝向不合适。仅两台同向并排时中心距最小 0.40 m，"
-                                    "其他队形至少 0.80 m，请增大间距或调整朝向。"))
+            if warning := self._layout_warning(slots):
+                raise ValueError(warning)
         except ValueError as exc:
             logger.warning(
                 "队形对话框参数校验失败 error=%s reference=%s raw_slots=%r",

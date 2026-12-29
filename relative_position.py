@@ -190,6 +190,30 @@ def formation_velocity(current_pose: Sequence[float], target_pose: Sequence[floa
     return forward, lateral, yaw_speed
 
 
+def pair_translation_velocities(poses, origins, reference, speed):
+    """Pace both robots on the same fixed axis used by the distance monitor.
+
+    A body yaw excursion during a step must not rotate the line of travel or
+    turn the entire row about the reference robot. Let the faster robot yield
+    up to a quarter of its speed. A stalled peer is handled by the independent
+    distance monitor. There is no reversal or speed-up of the lagging peer.
+    """
+    heading = origins[reference][2]
+    c, s = math.cos(heading), math.sin(heading)
+    direction = math.copysign(1., speed)
+    progress = {rid: direction * ((x - origins[rid][0]) * c + (y - origins[rid][1]) * s)
+                for rid, (x, y, _) in poses.items()}
+    slowest = min(progress.values())
+    commands = {}
+    for rid, (_, _, yaw) in poses.items():
+        # Ignore millimetre-scale jitter. Correct larger leads over roughly
+        # half a second instead of waiting for the 3 cm abort threshold.
+        excess = max(0., progress[rid] - slowest - .003)
+        paced = speed - direction * min(.25 * abs(speed), 2. * excess)
+        commands[rid] = (paced * math.cos(heading - yaw), paced * math.sin(heading - yaw), 0.)
+    return commands
+
+
 def formation_drive_velocity(current_pose, target_pose, reference_pose,
                              reference_velocity, max_speed):
     """Combine rigid formation feedforward with a bounded body-frame correction."""

@@ -1833,6 +1833,23 @@ def _refine_dense_recent_pose(source, target, initial, anchor, cell):
     return refined if new_score >= old_score else initial
 
 
+_RECENT_CELL_M = .075
+
+
+def _recent_raised_points(raw, center):
+    """Keep exactly the off-body raised returns used by recent registration."""
+    points = _as_points(raw)
+    radius = np.linalg.norm(points[:, :2] - center[:2], axis=1)
+    return points[(points[:, 2] >= center[2] - .15) & (radius > 1.05)]
+
+
+def recent_raised_cell_count(raw, center):
+    """Projected XY coverage before the solver's bounded work sample."""
+    raised = _recent_raised_points(raw, center)
+    raised[:, 2] = 0.
+    return len(voxel_downsample(raised, _RECENT_CELL_M))
+
+
 def _recent_planar_preview(source_points, target_points, robot_centers):
     """Return a rejection stage without exposing raw scans or device details."""
     import cv2
@@ -1844,12 +1861,10 @@ def _recent_planar_preview(source_points, target_points, robot_centers):
     centers = _as_points(robot_centers)
     if centers.shape != (2, 3):
         return reject("缺少双机中心位置")
-    cell = .075
+    cell = _RECENT_CELL_M
     structures = []
     for role, raw, center in zip(("跟随机", "基准机"), (source_points, target_points), centers):
-        points = _as_points(raw)
-        radius = np.linalg.norm(points[:, :2] - center[:2], axis=1)
-        raised = points[(points[:, 2] >= center[2] - .15) & (radius > 1.05)]
+        raised = _recent_raised_points(raw, center)
         if len(raised) < 30:
             return reject(f"{role}有效离地点不足（{len(raised)}/30）")
         if np.ptp(raised[:, 2]) < .15:

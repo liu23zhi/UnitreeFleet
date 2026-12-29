@@ -10,7 +10,7 @@ from mcp_dance_schema import DANCE_TOOLS, FILENAME, MAX_TRACKS
 
 DIRECTORY = Path(os.environ.get("UNITREE_MCP_DIR", Path.home() / ".unitree_multicontrol"))
 PORT = 18765
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_BYTES = 65536
 OFFLINE = "请先启动 MultiRobotApp.py 并在主窗口开启 MCP。"
@@ -37,7 +37,7 @@ PAIR = {"reference_id": TEXT, "follower_id": TEXT}
 ROBOT_IDS = {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 128,
              "uniqueItems": True}
 TOOLS = [
-    tool("fleet_status", "查看服务版本、连接、电量、避障、当前选择、保持、相对站位和逐机里程。用 last_motion 核对最近一次移动，停车后仍保留。"),
+    tool("fleet_status", "查看服务版本、连接、电量、避障、当前选择、保持、相对站位和逐机里程。用 last_motion 核对各轴峰值、制动时读数、末帧和足力循环。机身晃动也会改变里程计。"),
     tool("list_presets", "列出已保存的配置名及设备顺序、名称和类型，不返回连接凭据。"),
     tool("save_preset", "按给定顺序将设备列表中指定的机器人保存为配置，直接覆盖同名配置。不会连接或移动。", name_in_app=TEXT, robot_ids=ROBOT_IDS),
     tool("update_preset", "离线修改已有配置的名称或各位置的设备名，直接覆盖。robot_names 须按 list_presets 的顺序提供全部名称，保留原连接信息。",
@@ -58,7 +58,7 @@ TOOLS = [
     tool("drive_hold", "实机运动：保持队形短时平移，前、左为正，合速度最多 0.12 m/s，到时停车。", **PAIR,
          forward_mps=number(.12), left_mps=number(.12),
          duration_ms={"type": "integer", "minimum": 100, "maximum": 800}),
-    tool("drive_distance", "实机运动：保持队形直行 4–10 厘米，前正后负。按两机里程计共同制动，不自动补走。用 fleet_status.travel 复核逐机位移。", **PAIR,
+    tool("drive_distance", "实机运动：保持队形直行 4–10 厘米，前正后负。领先机减速，两机共同制动，不自动补走。核对 travel 和 last_motion，里程计通过仍需现场确认落脚。", **PAIR,
          forward_m=number(.10)),
     *DANCE_TOOLS,
     tool("dance_play", "实机运动：按当前完整设备顺序播放已检查的编排。robot_ids 必须与 fleet_status 的 robots 顺序一致。用 dance_status 查询，用 stop 停止。",

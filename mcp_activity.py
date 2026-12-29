@@ -80,6 +80,9 @@ class MCPActivity:
 
     def failed(self, name, reason):
         label = name if isinstance(name, str) and (name in _TOOLS or name in ("initialize", "HTTP")) else "tools/call"
+        if name == "calibrate_pair" and len(str(reason)) > 195:
+            # Keep the actual rejection reason after the four capture summaries.
+            reason = "… " + self._text(reason, 4096)[-195:]
         self.write(f"❌ {label} 失败 · {reason}", warning=True)
 
     @_best_effort
@@ -107,9 +110,9 @@ class MCPActivity:
                     detail += (f" · 前 {args['forward_mps']:g}、左 {args['left_mps']:g} m/s"
                                f" · {args['duration_ms']} ms")
                 elif name == "drive_distance":
-                    detail += f" · 前向目标 {args['forward_m']:.3f} m"
+                    detail += f" · 前向目标 {args['forward_m'] * 100:g} cm"
                 elif name == "adjust_formation":
-                    detail += (f" · 目标前 {args['forward_m']:g}、左 {args['left_m']:g} m"
+                    detail += (f" · 目标前 {args['forward_m'] * 100:g}、左 {args['left_m'] * 100:g} cm"
                                f" · 偏航 {args['yaw_deg']:g}°")
                 elif name == "calibrate_pair":
                     if args.get("follower_side"):
@@ -149,7 +152,7 @@ class MCPActivity:
         self.write(f"{name} · {detail}")
 
     @_best_effort
-    def task(self, name, status, reason, calibration=None):
+    def task(self, name, status, reason, report=None):
         if status == "failed":
             self.failed(name, reason)
         elif status in ("ok", "cancelled", "ended"):
@@ -160,12 +163,33 @@ class MCPActivity:
                 outcome = f"里程计复核通过 · {reason}"
             if name == "start_hold" and status == "ok":
                 outcome = "启动完成"
-            if calibration:
-                slot = calibration["slot"]
-                outcome += (f" · 前 {slot['forward_m']:.3f} m，左 {slot['left_m']:.3f} m，"
-                            f"偏航 {slot['yaw_deg']:.1f}° · 两轮差 {calibration['position_delta_m']:.3f} m / "
-                            f"{calibration['yaw_delta_deg']:.1f}°")
+            if name == "calibrate_pair" and report:
+                slot = report["slot"]
+                outcome += (f" · 前 {slot['forward_m'] * 100:.1f} cm，左 {slot['left_m'] * 100:.1f} cm，"
+                            f"偏航 {slot['yaw_deg']:.1f}° · 两轮差 {report['position_delta_m'] * 100:.1f} cm / "
+                            f"{report['yaw_delta_deg']:.1f}°")
+                if report.get("samples"):
+                    outcome += " · 各段离地格 " + "/".join(
+                        str(sample.get("raised_cells", "?")) for sample in report["samples"])
             self.write(f"{name} · {_TASKS.get(name, name)}{outcome}")
+        if report and "motion_id" in report:
+            self._motion_summary(report)
+
+    def _motion_summary(self, report):
+        def axes(values):
+            if not values or values["forward_m"] is None:
+                return "无读数"
+            return (f"{values['forward_m']*100:+.2f}/{values['left_m']*100:+.2f} cm"
+                    f"/{values['yaw_deg']:+.2f}°")
+
+        for rid, data in report["robots"].items():
+            cycles = data["sport"]["unload_reload_cycles"]
+            load = "无足力数据" if cycles is None else f"足力循环 {sum(cycles)} 次"
+            stable = "反馈稳定" if report["stationary_feedback"] else "停后稳定性未确认"
+            self.write(f"#{report['motion_id']} · {self._device(rid)} · 提交 {data['packets']} 包"
+                       f" · 前/左/偏航各轴峰值 {axes(data['peak'])}"
+                       f" · 撤销时 {axes(data['at_release'])} · 末帧 {axes(data)}"
+                       f" · {stable} · {load}")
 
     @_best_effort
     def step(self, index, rid, label, duration_ms):

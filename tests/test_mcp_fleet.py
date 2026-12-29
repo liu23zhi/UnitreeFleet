@@ -116,7 +116,9 @@ class FleetControlTests(unittest.TestCase):
 
     async def capture(self, rid, callback):
         self.emit(rid, callback, [[0., 0., .1]])
-        self.emit(rid, callback, [[0., 0., .1], [.2, 0., .1]])
+        grid = [[2. + .2 * i, .2 * j, .3 + .1 * (i % 3)]
+                for i in range(8) for j in range(8)]
+        self.emit(rid, callback, [[0., 0., .1], *grid])
 
     def run_calibration(self, args=PAIR):
         self.call("calibrate_pair", args)

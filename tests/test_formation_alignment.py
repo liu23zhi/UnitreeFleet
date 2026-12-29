@@ -239,7 +239,7 @@ class FormationAlignmentTests(unittest.TestCase):
         self.assertEqual(state["drive_packets"], dict.fromkeys(self.ids, 0))
         self.assertEqual(state["formation_packets"], {
             "reference": 0, "follower": sum(any(cmd.values()) for cmd in self._moves("follower"))})
-        self.assertGreaterEqual(time.monotonic() - first_zero, .14)
+        self.assertGreaterEqual(time.monotonic() - first_zero, .39)
         self.assertGreaterEqual(1 + y, .42)
         self.assertLessEqual(math.hypot(x, 1 + y - .40), .05)
         self.assertLessEqual(abs(yaw), math.radians(3.))
@@ -253,6 +253,40 @@ class FormationAlignmentTests(unittest.TestCase):
                                          follower=(0., -.46, 0.)))
         self._assert_group_stopped(state)
         self.assertEqual(len(self._moves("follower")), count)
+
+    def test_desktop_close_row_does_not_brake_on_a_single_three_degree_crossing(self):
+        self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")
+        def sample(deg):
+            return -.015, -.341, math.radians(deg)
+
+        state = self._hold(follower=sample(3.4))
+        self.manager.start_manual_formation(
+            self.ids, layout={"reference": (0., 0., 0.), "follower": (0., .66, 0.)}).result(1)
+        self.assertTrue(self._wait_until(lambda: bool(self._moves("follower")), follower=sample(3.4)))
+        count = len(self._moves("follower"))
+        self.assertTrue(self._wait_until(lambda: len(self._moves("follower")) > count, follower=sample(2.9)))
+        self.assertTrue(state["moving"])
+        self.assertTrue(self._wait_until(lambda: not state["moving"], follower=sample(1.9)))
+        stopped = time.monotonic()
+        count = len(self._moves("follower"))
+        self.assertTrue(self._wait_until(lambda: state["formation_result"] == "aligned", follower=sample(2.6)))
+        self.assertGreaterEqual(time.monotonic() - stopped, .38)
+        self.assertEqual(len(self._moves("follower")), count)
+        self.assertFalse(any(m["x"] or m["y"] for m in self._moves("follower")))
+
+    def test_desktop_straighten_logs_the_specific_post_stop_deviation(self):
+        self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")
+        start = (-.02, -.342, math.radians(3.2))
+        state = self._hold(follower=start)
+        self.manager.start_manual_formation(self.ids, straighten=True).result(1)
+        self.assertTrue(self._wait_until(lambda: bool(self._moves("follower")), follower=start))
+        self.assertTrue(self._wait_until(lambda: not state["moving"], follower=(*start[:2], math.radians(1.9))))
+        count = len(self._moves("follower"))
+        with self.assertLogs("unitree.backend", level="WARNING") as log:
+            self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None, follower=start))
+        self.assertIn("yaw_drift_deg=1.30", " ".join(log.output))
+        self.assertEqual(len(self._moves("follower")), count)
+        self._assert_group_stopped(state)
 
     def test_close_row_one_frozen_peer_cannot_confirm_settling(self):
         state = self._closing_row()
@@ -323,6 +357,170 @@ class FormationAlignmentTests(unittest.TestCase):
                                              follower=(0., -.46, 0.)))
         self.assertFalse(state["moving"])
         self.assertEqual(self._moves("follower")[-1], {"x": 0., "y": 0., "z": 0.})
+
+    def _remote_stall(self, *, straighten=False):
+        self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")
+        initial = (0., -.36, math.radians(5.1) if straighten else 0.)
+        plateau = (0., -.36, math.radians(2.4)) if straighten else (0., -.344, 0.)
+        with patch("backend._MCP_ALIGN_STALL_S", .15):
+            state = self._hold(follower=initial, mcp=True)
+            layout = None if straighten else {"reference": (0., 0., 0.), "follower": (0., .708, 0.)}
+            self.manager.start_manual_formation(self.ids, layout=layout, straighten=straighten).result(1)
+            self.assertTrue(self._wait_until(lambda: state["moving"], follower=initial))
+            self.assertTrue(self._wait_until(lambda: state["formation_result"] == "stalled",
+                                             follower=plateau))
+        self.assertFalse(state["moving"])
+        self.assertIsNotNone(state["formation_spec"])
+        for rid in self.ids:
+            self.assertEqual(self._moves(rid)[-1], {"x": 0., "y": 0., "z": 0.})
+        return state, plateau
+
+    def test_stalled_heading_uses_post_rebound_pose_for_next_hold(self):
+        from relative_position import formation_target_pose
+        with patch("relative_position.formation_target_pose", wraps=formation_target_pose) as target:
+            state, plateau = self._remote_stall(straighten=True)
+            count = len(self._moves("follower"))
+            def finished():
+                return state["formation_spec"] is None
+            self.assertFalse(self._wait_until(finished, follower=plateau, timeout=.40))
+            rebound = (0., -.36, math.radians(3.7))
+            self.assertFalse(self._wait_until(finished, follower=rebound, timeout=.30))
+            self.assertTrue(self._wait_until(finished, follower=rebound))
+            self.assertEqual(state["formation_result"], "stalled")
+            self.assertEqual(len(self._moves("follower")), count)
+            self.assertNotIn("formation_rebase_pending", state)
+            # Only a fresh simulated manual input may use the new baseline.
+            self.manager.update_manual_relative_position_input(self.ids, 0., .05, 0.).result(1)
+            self.assertTrue(self._wait_until(lambda: state["drive_packets"]["follower"], follower=rebound))
+            self.assertAlmostEqual(target.call_args.args[2][3], rebound[2])
+
+    def test_stalled_side_step_restarts_quiet_window_on_late_five_mm_rebound(self):
+        state, plateau = self._remote_stall()
+        counts = [len(self._moves(rid)) for rid in self.ids]
+        def finished():
+            return state["formation_spec"] is None
+        self.assertFalse(self._wait_until(finished, follower=plateau, timeout=.55))
+        rebound = (0., -.349, 0.)
+        self.assertFalse(self._wait_until(finished, follower=rebound, timeout=.25))
+        self.assertTrue(self._wait_until(finished, follower=rebound))
+        self.assertEqual(state["formation_result"], "stalled")
+        self.assertEqual([len(self._moves(rid)) for rid in self.ids], counts)
+
+    def test_stalled_row_losing_feedback_exits_without_rebasing(self):
+        state, _ = self._remote_stall()
+        count = len(self._moves("follower"))
+        until = time.monotonic() + 1.
+        while self.manager._manual_hold_state is not None and time.monotonic() < until:
+            self._publish_pose("reference")
+            time.sleep(.02)
+        self.assertIsNone(self.manager._manual_hold_state)
+        self.assertTrue(state["hold_error"])
+        self.assertEqual(state["formation_result"], "stalled")
+        self.assertNotIn("formation_rebase_pending", state)
+        self.assertEqual(len(self._moves("follower")), count)
+
+    def test_stalled_row_cannot_count_an_unobserved_gap_as_quiet_time(self):
+        state, plateau = self._remote_stall()
+        count = len(self._moves("follower"))
+        self._wait_until(lambda: False, follower=plateau, timeout=.10)
+
+        def catch_up():
+            # The first observation after a delayed tick looks fresh but the
+            # intervening trajectory was not visible to the controller.
+            time.sleep(.34)
+            state["pose_times"].update(dict.fromkeys(self.ids, self.manager._loop.time()))
+
+        self.manager._loop.call_soon_threadsafe(catch_up)
+        time.sleep(.36)
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=plateau, timeout=1.))
+        self.assertEqual(state["formation_result"], "stalled")
+        self.assertIn("位姿过期", state["hold_error"])
+        self.assertEqual(len(self._moves("follower")), count)
+
+    def test_stalled_row_cancellation_does_not_wait_for_the_feedback_window(self):
+        state, _ = self._remote_stall()
+        count = len(self._moves("follower"))
+        self.manager.cancel_relative_position_hold("manual").result(timeout=.35)
+        self.assertIsNone(self.manager._manual_hold_state)
+        self.assertIsNone(state["formation_spec"])
+        self.assertEqual(state["formation_result"], "stalled")
+        self.assertEqual(len(self._moves("follower")), count)
+
+    def test_stalled_row_that_never_settles_releases_hold_on_review_timeout(self):
+        state, _ = self._remote_stall()
+        count = len(self._moves("follower"))
+        started = time.monotonic()
+        while self.manager._manual_hold_state is not None and time.monotonic() - started < 2.6:
+            self._publish_pose("reference")
+            shift = .008 if int((time.monotonic() - started) * 8) % 2 else 0.
+            self._publish_pose("follower", y=-.344 - shift)
+            time.sleep(.02)
+        self.assertIsNone(self.manager._manual_hold_state)
+        self.assertIn("未稳定", state["hold_error"])
+        self.assertEqual(state["formation_result"], "stalled")
+        self.assertEqual(len(self._moves("follower")), count)
+
+    def test_remote_in_tolerance_frame_must_remain_good_for_400_ms(self):
+        state = self._closing_row()
+        self.assertTrue(self._wait_until(lambda: not state["moving"], follower=(0., -.554, 0.)))
+        count = len(self._moves("follower"))
+        self.assertFalse(self._wait_until(lambda: state["formation_spec"] is None,
+                                          follower=(0., -.554, 0.), timeout=.30))
+        self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                         follower=(0., -.54, 0.)))
+        self._assert_group_stopped(state)
+        self.assertEqual(len(self._moves("follower")), count)
+
+    def test_remote_motion_deadline_does_not_cut_short_post_stop_review(self):
+        # Simulate slow but steady progress until just before the 5 s limit.
+        state = self._closing_row()
+        start = time.monotonic()
+        while time.monotonic() - start < 4.70:
+            self._publish_pose("reference")
+            self._publish_pose("follower", y=-.46 - .015 * (time.monotonic() - start))
+            time.sleep(.02)
+        self.assertTrue(self._wait_until(lambda: not state["moving"], follower=(0., -.554, 0.)))
+        count = len(self._moves("follower"))
+        self.assertTrue(self._wait_until(lambda: state["formation_spec"] is None,
+                                         follower=(0., -.554, 0.)))
+        self.assertGreater(time.monotonic() - start, 5.)
+        self.assertEqual(state["formation_result"], "aligned")
+        self.assertEqual(len(self._moves("follower")), count)
+
+    def test_remote_timeout_never_turns_into_arrival_during_post_stop_review(self):
+        state = self._closing_row()
+        start = time.monotonic()
+        while state["moving"] and time.monotonic() - start < 5.7:
+            self._publish_pose("reference")
+            self._publish_pose("follower", y=-.46 - .018 * (time.monotonic() - start))
+            time.sleep(.02)
+        self.assertEqual(state["formation_result"], "timeout")
+        self.assertIsNotNone(state["formation_spec"])
+        count = len(self._moves("follower"))
+        self.assertTrue(self._wait_until(lambda: state["formation_spec"] is None,
+                                         follower=(0., -.554, 0.)))
+        self.assertEqual(state["formation_result"], "timeout")
+        self.assertEqual(len(self._moves("follower")), count)
+
+    def test_stall_without_successful_brake_submission_never_rebases(self):
+        with patch("backend._MCP_ALIGN_STALL_S", .15):
+            state = self._closing_row()
+            pub = state["pubs"]["follower"]
+            submit = pub.publish_without_callback
+
+            def reject_brake(topic, payload, *args):
+                if topic == RTC_TOPIC["SPORT_MOD"] and payload["header"]["identity"]["api_id"] == SPORT_CMD["StopMove"]:
+                    return False
+                return submit(topic, payload, *args)
+
+            with patch.object(pub, "publish_without_callback", side_effect=reject_brake):
+                self.assertTrue(self._wait_until(lambda: self.manager._manual_hold_state is None,
+                                                 follower=(0., -.46, 0.)))
+        self.assertTrue(state["stop_failed"])
+        self.assertEqual(state["formation_result"], "stalled")
+        self.assertEqual(state["hold_error"], state["formation_error"])
+        self.assertNotIn("formation_rebase_pending", state)
 
     def test_compact_layout_does_not_swap_sides(self):
         self.manager.avoidance_state = lambda rid: AvoidanceState(True, True, "verified")

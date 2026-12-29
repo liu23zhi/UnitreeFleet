@@ -409,15 +409,39 @@ _EN: dict[str, str] = {
     "定格点云": "Freeze point clouds",
     "正在等待实时点云…": "Waiting for live point clouds…",
     "保持相对位置": "Hold formation",
+    "队形排布与自动摆正": "Formation layout and alignment",
+    "基准设备：{name}（保持原地，以它当前机头方向为前方）":
+        "Reference robot: {name} (stays in place, facing forward)",
+    "横排（左右）": "Row (left/right)",
+    "纵列（前后）": "Column (front/back)",
+    "方阵（行列）": "Grid",
+    "间距": "Spacing",
+    " 列": " columns",
+    "应用预设": "Apply preset",
+    "前进/后退 (cm)": "Forward/back (cm)",
+    "左移/右移 (cm)": "Left/right (cm)",
+    "朝向 (°)": "Heading (°)",
+    "前": "Front",
+    "左": "Left",
+    "暂无队形目标": "No formation targets",
+    "{name}（基准）": "{name} (reference)",
+    "仅摆正方向（保持当前站位）": "Align headings only (keep positions)",
+    "按队形自动调整": "Apply formation",
+    "队形参数无效": "Invalid formation",
+    "当前中心距约 {distance:.1f} cm，跟随机到目标的直线距离约 {travel:.1f} cm。近距只能在同侧横排调整，且需预留转向和停车空间。请重新选择目标。":
+        "Current centre spacing is about {distance:.1f} cm. The target is about {travel:.1f} cm from the follower. "
+        "A close pair must stay side by side, with room to turn and stop. Choose a different target.",
+    "检测到设备间距过近（{distance_cm:.1f} cm），已停止队形调整。请先手动将设备分开到至少 80 cm 后重试。":
+        "Formation stopped at {distance_cm:.1f} cm. Separate the robots by at least 80 cm before retrying.",
     "正在读取当前站位，收到位姿后打开队形排布…": "Reading robot positions before opening the layout…",
     "当前站位不可用或已变化，请等待位姿稳定后重新打开队形排布。":
         "Positions have changed or are unavailable. Reopen the layout when feedback is stable.",
     "请先停止当前移动或队形调整。": "Stop the current movement or formation adjustment first.",
-    "目标间距或朝向不合适。仅两台同向并排时中心距最小 0.40 m，其他队形至少 0.80 m，请增大间距或调整朝向。":
-        "Check the spacing and headings. Only two robots side by side facing the same way can use 0.40 m centre spacing. Other layouts require 0.80 m.",
-    "正数表示基准前方或左方。双机横排默认沿用当前横向间距，仅两台同向并排时中心距最小 0.40 m，其他队形至少 0.80 m。调整时不会自动关闭避障。请核对目标和沿途空间，可用「停止移动」或取消保持来中断。":
+    "目标间距或朝向不合适。仅两台同向并排时中心距最小 40 cm，其他队形至少 80 cm，请增大间距或调整朝向。":
+        "Check the spacing and headings. Only two robots side by side facing the same way can use 40 cm centre spacing. Other layouts require 80 cm.",
+    "正数表示基准前方或左方。双机横排默认沿用当前横向间距，仅两台同向并排时中心距最小 40 cm，其他队形至少 80 cm。调整时不会自动关闭避障。请核对目标和沿途空间，可用「停止移动」或取消保持来中断。":
         "Positive values point forward or left. A pair keeps its current lateral spacing by default. "
-        "Minimum centre spacing is 0.40 m for a parallel pair side by side and 0.80 m otherwise. "
+        "Minimum centre spacing is 40 cm for a parallel pair side by side and 80 cm otherwise. "
         "Obstacle avoidance stays unchanged. Check the targets and route. "
         "Use Stop movement or cancel the hold to interrupt.",
     "将保持当前相对站位，把所有设备朝向对齐到基准设备。\n若尚未校准，会先打开点云校准；确认校准后自动继续。\n调整期间不会自动关闭避障。请确认设备与目标路线周围没有障碍。\n机器人会以低速自动移动，确定继续吗？":
@@ -432,6 +456,7 @@ _EN: dict[str, str] = {
     "近距横排预计净空不足，已停止整组移动。": "Insufficient predicted clearance. Group movement stopped.",
     "保持移动指令未能提交，已停止整组移动。": "A drive command could not be submitted. Group movement stopped.",
     "停车后队形仍有变化，请核对实际站位。": "Formation changed after braking. Check the actual positions.",
+    "停车后站位未稳定，未更新保持基准。": "Positions did not settle after braking. The hold reference was not updated.",
     "停车指令未完整提交，请现场确认设备状态。": "Some stop commands were not submitted. Check the robots on site.",
     "点云校准": "Calibrate point clouds",
     "已校准": "Calibrated",
@@ -447,8 +472,8 @@ _EN: dict[str, str] = {
     "反馈中断后站位已变化，请重新校准":
         "The formation changed during the feedback interruption. Recalibrate before continuing.",
     "位姿已恢复，继续保持原队形。": "Pose feedback restored. Keeping the original formation.",
-    "保持时两机间距过近（{distance:.2f} m），已停止整组移动。":
-        "Two robots are too close ({distance:.2f} m). The group has been stopped.",
+    "保持时两机间距过近（{distance_cm:.1f} cm），已停止整组移动。":
+        "Two robots are too close ({distance_cm:.1f} cm). The group has been stopped.",
     "相对位置保持已停止": "Formation control stopped",
     "保持相对位置已停止：{error}": "Formation control stopped: {error}",
     "已收到位姿，正在使用 {lidar} 台设备的雷达定位数据保持相对位置。":
