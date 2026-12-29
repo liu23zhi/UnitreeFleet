@@ -21,7 +21,8 @@ class MCPController:
         self.bridge = LocalBridge(self.dispatch, parent=window, on_initialize=self.initialize)
         self.activity = MCPActivity(window._manager, self.bridge)
         self.bridge.rejected.connect(self.activity.failed)
-        self.fleet = FleetControl(window, on_task=self.activity.task)
+        self.fleet = FleetControl(window, on_task=self.activity.task,
+                                  allow_unverified_avoidance=self._allow_unverified_avoidance)
         window._control_panel.manual_control_requested.connect(self.fleet.take_over)
         self.library = DanceLibrary()
         self.player = None
@@ -33,6 +34,12 @@ class MCPController:
     @property
     def frozen(self):
         return self.initialized or self.emergency
+
+    def _allow_unverified_avoidance(self):
+        # The hold loop also reads this from its worker thread. Keep it
+        # independent of widget state and unapplied settings.
+        return (self.bridge.allow_control and self.bridge.allow_unverified_avoidance
+                and self.bridge.is_listening())
 
     def _listener_changed(self):
         if not self.bridge.is_listening():
@@ -114,7 +121,8 @@ class MCPController:
             return self._dance_status()
         if name == "fleet_status":
             result = dict(self.fleet.dispatch(name, args), dance=self._dance_status(),
-                          allow_control=self.bridge.allow_control, gui_frozen=self.frozen)
+                          allow_control=self.bridge.allow_control, gui_frozen=self.frozen,
+                          allow_unverified_avoidance=self._allow_unverified_avoidance())
             if self.bridge.allow_control:
                 for robot in result["robots"]:
                     if sample := self.window._manager.last_manual_stick(robot["id"]):

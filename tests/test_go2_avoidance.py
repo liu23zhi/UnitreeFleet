@@ -66,8 +66,8 @@ class AvoidanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_set_timeout_queries_actual_state_once_without_a_second_write(self):
         for response, status, actual, possible in (
                 (ack(data={"enable": False}), "verified", False, True),
-                (ack(data={"enable": True}), "mismatch", True, False),
-                (ack(99), "error", None, False),
+                (ack(data={"enable": True}), "mismatch", True, True),
+                (ack(99), "error", None, True),
                 (asyncio.TimeoutError(), "error", None, True)):
             with self.subTest(status=status, actual=actual, possible=possible):
                 wire = AsyncMock(side_effect=[asyncio.TimeoutError(), response])

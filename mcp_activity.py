@@ -59,7 +59,10 @@ class MCPActivity:
         host, port = self.bridge.bind_address
         auth = "需要令牌" if self.bridge.token else "未启用令牌"
         control = "允许实机控制" if self.bridge.allow_control else "未授权实机控制"
-        self.write(f"正在监听 {host}:{port} · {auth} · {control}")
+        allowed = self.bridge.allow_unverified_avoidance
+        avoidance = ("本次允许避障关闭或未知时双机移动，请确认路线畅通，全程现场看护并准备紧急停止"
+                     if allowed else "未授权避障关闭或未知时双机移动")
+        self.write(f"正在监听 {host}:{port} · {auth} · {control} · {avoidance}", warning=allowed)
 
     def _device(self, rid):
         robot = self.manager.get_robot(rid)

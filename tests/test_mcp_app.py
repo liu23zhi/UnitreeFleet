@@ -74,6 +74,94 @@ class AppTests(unittest.TestCase):
         self.mcp.bridge.start(allow_control=True)
         self.mcp.initialize()
 
+    def test_avoidance_permission_requires_control_and_cannot_be_granted_remotely(self):
+        self.mcp.bridge.start(allow_unverified_avoidance=True)
+        self.mcp.initialize()
+        self.assertIs(self.mcp.bridge.allow_unverified_avoidance, False)
+        self.assertIs(self.call("fleet_status", {})["allow_unverified_avoidance"], False)
+        self.mcp.shutdown()
+        self.start_client()
+        for name, args in (("fleet_status", {}), ("set_avoidance", {}),
+                           ("start_hold", {"reference_id": "a", "follower_id": "b"})):
+            with self.assertRaisesRegex(ToolError, "参数无效"):
+                self.call(name, dict(args, allow_unverified_avoidance=True))
+        self.assertIs(self.call("fleet_status", {})["allow_unverified_avoidance"], False)
+        self.send.assert_not_called()
+
+    def test_local_avoidance_permission_is_for_one_start_and_not_saved(self):
+        self.window._mcp_btn.click()
+        settings = self.window.findChild(MCPSettingsDialog)
+        self.addCleanup(settings.close)
+        choice = settings._allow_unverified_avoidance
+        self.assertFalse(choice.isEnabled())
+        self.assertFalse(choice.isChecked())
+        settings._control.click()
+        self.assertTrue(choice.isEnabled())
+        choice.click()
+        self.assertIn("现场看护", settings._warning.text())
+        settings._control.click()
+        self.assertFalse(choice.isEnabled())
+        self.assertFalse(choice.isChecked())
+        settings._control.click()
+        choice.click()
+        with (patch.object(self.manager, "set_avoidance") as configure,
+              self.assertLogs("unitree.mcp", level="INFO") as events):
+            settings._apply.click()
+            self.assertIs(self.mcp.bridge.allow_unverified_avoidance, True)
+            self.assertFalse(choice.isChecked())
+            self.assertIn("下次启动", choice.text())
+            self.assertIn("当前服务允许", settings._avoidance_status.text())
+            self.assertIn("现场看护", settings._warning.text())
+            for filename in ("mcp-settings.json", "mcp-local.json"):
+                saved = json.loads((self.directory / filename).read_text("utf-8"))
+                self.assertNotIn("allow_unverified_avoidance", saved)
+                self.assertNotIn("allow_control", saved)
+            settings._apply.click()
+            self.assertTrue(self.mcp.bridge.allow_control)
+            self.assertIs(self.mcp.bridge.allow_unverified_avoidance, False)
+            self.assertIn("当前服务未授权", settings._avoidance_status.text())
+            configure.assert_not_called()
+        text = "\n".join(events.output)
+        self.assertIn("本次允许避障关闭或未知时双机移动", text)
+        self.assertIn("现场看护", text)
+        self.assertIn("未授权避障关闭或未知时双机移动", text)
+        self.assertNotIn(self.mcp.bridge.token, text)
+
+    def test_status_and_background_permission_revoke_on_takeover_and_estop(self):
+        with ThreadPoolExecutor(1) as pool:
+            def allowed():
+                return pool.submit(self.mcp.fleet._allow_unverified_avoidance).result(timeout=1)
+
+            for action in (self.window._mcp_takeover, self.window._mcp_estop):
+                self.mcp.bridge.start(allow_control=True, allow_unverified_avoidance=True)
+                self.mcp.initialize()
+                self.assertIs(self.call("fleet_status", {})["allow_unverified_avoidance"], True)
+                self.assertIs(allowed(), True)
+                action.click()
+                self.assertIs(allowed(), False)
+                self.assertIs(self.mcp.bridge.allow_unverified_avoidance, False)
+                self.assertFalse(self.mcp.bridge.is_listening())
+
+    def test_avoidance_permission_is_cleared_on_failed_start(self):
+        settings = MCPSettingsDialog(self.mcp.bridge, self.mcp.shutdown)
+        self.addCleanup(settings.close)
+        for key in ("allow_control", "allow_unverified_avoidance"):
+            with self.assertRaises(ToolError):
+                self.mcp.bridge.start(**{key: "false"})
+        settings._control.click()
+        settings._allow_unverified_avoidance.click()
+        with (patch("mcp_bridge._Server", side_effect=OSError("unavailable")),
+              patch("mcp_settings.QMessageBox.warning") as warning):
+            settings._apply.click()
+            warning.assert_called_once()
+        self.assertFalse(settings._allow_unverified_avoidance.isChecked())
+        self.assertFalse(self.mcp.bridge.is_listening())
+        self.assertIs(self.mcp.bridge.allow_unverified_avoidance, False)
+        settings._control.setChecked(True)
+        settings._apply.click()
+        self.assertTrue(self.mcp.bridge.is_listening())
+        self.assertIs(self.mcp.bridge.allow_unverified_avoidance, False)
+
     def test_manual_stick_summary_requires_control_and_current_connection(self):
         robot = self.manager.get_robot("a")
         pub = robot.conn.datachannel.pub_sub

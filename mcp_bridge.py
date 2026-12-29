@@ -193,6 +193,7 @@ class LocalBridge(QObject):
         self.token = ""
         self.lan = False
         self.allow_control = False
+        self.allow_unverified_avoidance = False
 
     def saved_options(self):
         """Only network and authentication preferences survive application exit."""
@@ -237,11 +238,14 @@ class LocalBridge(QObject):
             logger.error("MCP request failed: %s (%s)", name or "initialize", type(exc).__name__)
             future.set_exception(ToolError("操作失败，请查看应用日志。"))
 
-    def start(self, *, lan=False, port=None, require_token=True, token="", allow_control=False):
+    def start(self, *, lan=False, port=None, require_token=True, token="", allow_control=False,
+              allow_unverified_avoidance=False):
         if self.is_listening():
             raise ToolError("MCP 已开启")
         if not isinstance(lan, bool):
             raise ToolError("MCP 局域网设置无效")
+        if type(allow_control) is not bool or type(allow_unverified_avoidance) is not bool:
+            raise ToolError("MCP 控制权限设置无效")
         port = self.port if port is None else port
         if type(port) is not int or not 0 <= port <= 65535:
             raise ToolError("MCP 端口无效")
@@ -297,6 +301,9 @@ class LocalBridge(QObject):
             self.lan = lan
             self.port = port
             self.allow_control = allow_control
+            # Publish live permissions only after successful startup. Neither
+            # permission belongs in preferences or local client discovery.
+            self.allow_unverified_avoidance = allow_control and allow_unverified_avoidance
             self._generation = generation
             self.changed.emit()
         except Exception:
@@ -305,6 +312,7 @@ class LocalBridge(QObject):
 
     def stop(self):
         self._generation = None
+        self.allow_unverified_avoidance = False
         self.allow_control = False
         self.lan = False
         if self._server is not None:

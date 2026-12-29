@@ -50,7 +50,8 @@ from i18n import tr as _t
 from go2_avoidance import AvoidanceSession, AvoidanceState
 from go2_joystick_observation import JoystickObservation
 from formation_layout import (
-    CLOSE_SPEED_MPS, CLOSE_YAW_RATE, DEFAULT_SPACING_M, MIN_CENTER_CLEARANCE_M,
+    CLOSE_SPEED_MPS, CLOSE_YAW_RATE, COLUMN_ORBIT_SPEED_MPS, DEFAULT_SPACING_M, MIN_CENTER_CLEARANCE_M,
+    ColumnTransition,
     FormationSlot, compact_approach, compact_commands, compact_path_ok, layout_clearance_ok, row_side,
     outward_axis, outward_velocity, pace_manual_pair, plan_column_transition, relative_slot,
     segment_distance, slot_pose, ROW_YAW_LIMIT_DEG,
@@ -110,8 +111,6 @@ _FORMATION_EMERGENCY_CLEARANCE_M = 0.60
 _FORMATION_WAYPOINT_TOLERANCE_M = 0.01
 _COLUMN_WAYPOINT_TOLERANCE_M = .03
 _COLUMN_TRACK_TOLERANCE_M = .07
-_COLUMN_ORBIT_SPEED_MPS = .12
-_LOCAL_ADJUSTMENT_LIMIT_M = .20
 _LOCAL_CONFIRMATION_S = 30.
 _FORMATION_YAW_FIRST_DISTANCE_M = 0.15
 _FORMATION_YAW_FIRST_ANGLE_RAD = math.radians(10.0)
@@ -704,6 +703,8 @@ class LocalAdjustmentRequest:
     target: FormationSlot
     straighten: bool
     avoidance: tuple[AvoidanceState, AvoidanceState]
+    column_plan: ColumnTransition | None = None
+    compact: bool = True
     decision: Future = field(default_factory=Future, repr=False)
 
     @property
@@ -715,12 +716,15 @@ class LocalAdjustmentRequest:
         return abs(math.remainder(self.current.yaw_deg - self.target.yaw_deg, 360.))
 
     def eligible(self):
-        return (self.distance_m <= _LOCAL_ADJUSTMENT_LIMIT_M + 1e-9
-                and self.turn_deg <= ROW_YAW_LIMIT_DEG
-                and all(abs(slot.left_m) > abs(slot.forward_m) for slot in (self.current, self.target))
-                and compact_path_ok((0., 0., 0.), slot_pose(self.current), slot_pose(self.target))
-                and all(s.verified_on or s.local_confirmation_possible for s in self.avoidance)
-                and any(s.local_confirmation_possible for s in self.avoidance))
+        if not all(s.verified_on or s.local_confirmation_possible for s in self.avoidance):
+            return False
+        if self.column_plan is not None:
+            return (not self.straighten and self.column_plan.path[-1] == self.target
+                    and plan_column_transition(self.current, self.target) is not None)
+        if self.compact:
+            return (self.turn_deg <= ROW_YAW_LIMIT_DEG
+                    and compact_path_ok((0., 0., 0.), slot_pose(self.current), slot_pose(self.target)))
+        return all(math.hypot(s.forward_m, s.left_m) >= DEFAULT_SPACING_M for s in (self.current, self.target))
 
 
 # ──────────────────────────────────────────────────────────
@@ -1179,20 +1183,37 @@ class RobotManager(QObject):
             if any(self._robots[rid].needs_recovery for rid in ids):
                 raise RuntimeError(_t("请在本机确认设备已恢复站立后重新启动保持。"))
 
+    def mcp_avoidance_ready(self, ids, state=None):
+        """An explicit local exception is scoped to its original MCP hold."""
+        if len(ids) != 2 or len(set(ids)) != 2:
+            return False
+        if state is not None:
+            if (state is not self._manual_hold_state or not state.get("mcp_control")
+                    or set(ids) != set(state["robot_ids"])):
+                return False
+            authorized = state.get("mcp_avoidance_grant")
+            if callable(authorized) and authorized() is True:
+                return True
+        return all((s := self.avoidance_state(rid)).status == "verified" and s.actual is True
+                   for rid in ids)
+
     def _check_hold_motion(self, state, *, compact=False):
-        """Require verified avoidance for MCP and protected automatic maneuvers."""
+        """Check the live motion policy without changing either robot's settings."""
         self._check_hold_context(state, compact=compact)
-        if state.get("mcp_control") or compact:
+        if state.get("mcp_control"):
+            if state.get("paused"):
+                raise RuntimeError(_t("控制任务已取消或连接已变化"))
+            if not self.mcp_avoidance_ready(state["robot_ids"], state):
+                raise RuntimeError(_t("MCP 移动要求所有设备的避障均已确认开启。"))
+        elif compact:
             for rid in state["robot_ids"]:
                 avoidance = self.avoidance_state(rid)
                 if avoidance.status == "verified" and avoidance.actual is True:
                     continue
-                if state.get("mcp_control"):
-                    raise RuntimeError(_t("MCP 移动要求所有设备的避障均已确认开启。"))
                 if avoidance.actual is False:
-                    raise RuntimeError(_t("「{name}」的避障已关闭。本次自动调整要求两台设备均确认开启避障。",
+                    raise RuntimeError(_t("「{name}」的避障已关闭，请在本机重新发起并确认本次调整。",
                                           name=self._robots[rid].name))
-                raise RuntimeError(_t("本次自动调整需要两台设备均已确认开启避障，请检查避障回读。"))
+                raise RuntimeError(_t("避障未确认开启，请在本机重新发起并确认本次调整。"))
 
     def manual_relative_slots(self, robot_ids, reference_id=None):
         """Current slots in the active manual hold's reference body frame."""
@@ -1589,18 +1610,18 @@ class RobotManager(QObject):
         return self._submit(self._stop_relative_position_hold_async(hold_id, through=cutoff))
 
     def start_manual_relative_position_hold(self, robot_ids, reference_id=None, *, formation=None,
-                                            mcp_control=False):
+                                            mcp_control=False, mcp_avoidance_grant=None):
         ids = tuple(dict.fromkeys(robot_ids))
         if formation is not None:
             formation = self._bind_formation(ids, formation)
         return self._start_in_context(("hold", "manual"), ids,
             lambda tickets, version: self._start_manual_relative_position_hold_async(
                 list(ids), reference_id, expected=tickets, intent=version,
-                formation=formation, mcp_control=mcp_control))
+                formation=formation, mcp_control=mcp_control, mcp_avoidance_grant=mcp_avoidance_grant))
 
     def start_manual_formation(self, robot_ids, *, layout=None, straighten=False,
                                reference_id=None, disable_avoidance=False, column_start=None,
-                               prompt_local=False):
+                               prompt_local=None):
         """Start or redirect the manual hold to a computer-defined formation.
 
         ``layout`` maps every selected robot to ``(forward_m, left_m, yaw_deg)``
@@ -1610,8 +1631,9 @@ class RobotManager(QObject):
         for followers during this formation episode and restores it afterwards.
         ``column_start`` is the close-row pose previewed in the desktop editor.
         It cannot start a new hold or authorize an MCP maneuver.
-        ``prompt_local`` permits asking the operator about a small same-side
-        correction. It does not itself grant permission to move.
+        The desktop explicitly requests either an operator prompt (True)
+        or verified avoidance (False). Neither grants permission by itself.
+        With no desktop caller, preserve the existing automatic checks.
         """
         from formation_layout import normalize_slots
 
@@ -1637,39 +1659,29 @@ class RobotManager(QObject):
             if reference_id not in (None, fixed_reference):
                 raise RuntimeError(_t("自动摆正沿用当前基准设备"))
             reference_id = fixed_reference
-            if straighten:
-                spec = {"mode": "straighten", "disable_avoidance": bool(disable_avoidance)}
-            else:
-                slots = normalize_slots(ids, reference_id, layout)
-                spec = {"mode": "layout", "slots": {
-                    rid: (slot.forward_m, slot.left_m, slot.yaw_deg)
-                    for rid, slot in slots.items()
-                }, "disable_avoidance": bool(disable_avoidance)}
-                if column_start is not None:
-                    spec["column_start"] = column_start
-            if prompt_local:
-                spec["prompt_local"] = True
-            logger.info(
-                "主界面队形请求沿用活动保持 reference=%s spec=%r",
-                reference_id, spec)
-            return self._submit(self._apply_manual_formation_async(state, self._bind_formation(ids, spec)))
-        if ("manual" in self._relative_position_hold_start_tasks
-                or "manual" in self._relative_position_hold_tasks):
+        elif ("manual" in self._relative_position_hold_start_tasks
+              or "manual" in self._relative_position_hold_tasks):
             raise RuntimeError(_t("相对位置保持正在启动，请稍后再试"))
         if reference_id is not None and reference_id not in ids:
             raise ValueError(_t("基准设备不在选中的设备中"))
         reference_id = reference_id or (
             calibration[0] if calibration[0] in ids else ids[0])
-        if straighten:
-            spec = {"mode": "straighten", "disable_avoidance": bool(disable_avoidance)}
-        else:
+        spec = {"mode": "straighten" if straighten else "layout", "disable_avoidance": bool(disable_avoidance)}
+        if not straighten:
             slots = normalize_slots(ids, reference_id, layout)
-            spec = {"mode": "layout", "slots": {
-                rid: (slot.forward_m, slot.left_m, slot.yaw_deg)
-                for rid, slot in slots.items()
-            }, "disable_avoidance": bool(disable_avoidance)}
+            spec["slots"] = {rid: (slot.forward_m, slot.left_m, slot.yaw_deg) for rid, slot in slots.items()}
+        if column_start is not None:
+            spec["column_start"] = column_start
         if prompt_local:
             spec["prompt_local"] = True
+        elif len(ids) == 2 and not disable_avoidance:
+            # Never silently downgrade a verified desktop move to an
+            # unconfirmed one after submission, even outside the close row.
+            spec["require_avoidance"] = prompt_local is False or all(
+                self.avoidance_state(rid).verified_on for rid in ids)
+        if active_hold:
+            logger.info("主界面队形请求沿用活动保持 reference=%s spec=%r", reference_id, spec)
+            return self._submit(self._apply_manual_formation_async(state, self._bind_formation(ids, spec)))
         logger.info(
             "主界面队形请求无活动保持，启动新保持 reference=%s spec=%r",
             reference_id, spec)
@@ -1727,12 +1739,15 @@ class RobotManager(QObject):
         if self._formation_cancelled(spec):
             raise RuntimeError(_t("控制任务已取消或连接已变化"))
         if state.get("mcp_control") and spec.get("disable_avoidance"):
-            raise RuntimeError(_t("MCP 移动要求所有设备的避障均已确认开启。"))
-        if spec.get("column_start") is not None:
+            raise RuntimeError(_t("MCP 不能代为关闭设备避障。"))
+        if spec.get("column_start") is not None or spec.get("prompt_local"):
             if (state.get("formation_spec") is not None or state.get("moving")
                     or state.get("input") or state.get("paused")):
                 raise RuntimeError(_t("请先停止当前移动或队形调整。"))
-            self._check_hold_motion(state, compact=True)
+            if spec.get("prompt_local") and not state.get("mcp_control"):
+                self._check_hold_context(state, compact=True)
+            else:
+                self._check_hold_motion(state, compact=True)
         revision = state.get("formation_revision", 0) + 1
         state["formation_spec"] = spec
         state["formation_revision"] = revision
@@ -1747,7 +1762,7 @@ class RobotManager(QObject):
         return state["hold_id"]
 
     async def _start_manual_relative_position_hold_async(self, robot_ids, reference_id, *, expected=None, intent=None,
-                                                         formation=None, mcp_control=False):
+                                                         formation=None, mcp_control=False, mcp_avoidance_grant=None):
         calibration = self._manual_hold_calibration(robot_ids)
         if calibration is None:
             raise RuntimeError(_t("请先校准当前选中的所有 Go2"))
@@ -1756,7 +1771,8 @@ class RobotManager(QObject):
             reference_id = calibrated_reference if calibrated_reference in robot_ids else robot_ids[0]
         return await self._prepare_relative_position_hold(
             robot_ids, transforms, reference_id, "manual", calibration=calibration,
-            expected=expected, intent=intent, formation=formation, mcp_control=mcp_control)
+            expected=expected, intent=intent, formation=formation, mcp_control=mcp_control,
+            mcp_avoidance_grant=mcp_avoidance_grant)
 
     def update_manual_relative_position_input(self, robot_ids, lx, ly, rx, *, context=None):
         if self._rec_hook:
@@ -1893,7 +1909,8 @@ class RobotManager(QObject):
 
     async def _prepare_relative_position_hold(self, robot_ids: List[str], ground_markers: dict,
                                               reference_id: str, hold_id: str, *, calibration=None,
-                                              expected=None, intent=None, formation=None, mcp_control=False):
+                                              expected=None, intent=None, formation=None, mcp_control=False,
+                                              mcp_avoidance_grant=None):
         if (hold_id in self._relative_position_hold_start_tasks
                 or hold_id in self._relative_position_hold_tasks):
             raise RuntimeError(_t("相对位置保持已在执行"))
@@ -2145,6 +2162,7 @@ class RobotManager(QObject):
                 "hold_id": hold_id,
                 "formation_spec": formation,
                 "mcp_control": mcp_control,
+                "mcp_avoidance_grant": mcp_avoidance_grant if mcp_control else None,
                 "mcp_observer": mcp_observer,
                 "formation_revision": 0,
                 "formation_result": None,
@@ -2683,23 +2701,31 @@ class RobotManager(QObject):
 
         def check_local_context():
             self._check_hold_context(state, compact=True)
-            if (remote or column_plan is not None or not compact_layout or state.get("paused")
+            if (remote or len(ids) != 2 or state.get("paused")
                     or state.get("input") is not None or state.get("formation_spec") is not formation
+                    or state["formation_revision"] != formation_revision
                     or self._formation_cancelled(formation)):
                 raise RuntimeError(_t("控制任务已取消或连接已变化"))
-            if local_request is not None and any(
-                    self.avoidance_state(rid) is not snapshot
-                    for rid, snapshot in zip(ids, local_request.avoidance)):
-                raise RuntimeError(_t("避障状态已变化，本次微调确认已失效。"))
+            if local_request is not None:
+                for rid, snapshot in zip(ids, local_request.avoidance):
+                    live = self.avoidance_state(rid)
+                    # With no SDK read-back session, avoidance_state creates
+                    # a new "unknown" value. The motion tickets still bind
+                    # the transport. A new real read invalidates the request.
+                    if live is not snapshot and (snapshot.connection_epoch is not None or live != snapshot):
+                        raise RuntimeError(_t("避障状态已变化，本次调整确认已失效。"))
 
         def local_at_target(current, target):
             # Widening to a regular row must actually cross 80 cm. The 5 cm
             # tolerance cannot consume that boundary, even between ticks.
             if not straighten and math.hypot(*current[:2]) < DEFAULT_SPACING_M <= math.hypot(*target[:2]):
                 return False
-            return ((straighten or math.dist(current[:2], target[:2]) <= settled_distance)
-                    and abs(math.remainder(current[2] - target[2], math.tau)) <= settled_yaw
-                    and compact_path_ok((0., 0., 0.), current, target))
+            if column_plan is not None:
+                return False
+            geometry_ok = (compact_path_ok((0., 0., 0.), current, target) if compact_layout else
+                           math.hypot(*current[:2]) >= DEFAULT_SPACING_M)
+            return (geometry_ok and (straighten or math.dist(current[:2], target[:2]) <= settled_distance)
+                    and abs(math.remainder(current[2] - target[2], math.tau)) <= settled_yaw)
 
         def check_layout_motion(*, dispatch=False):
             if review_only or local_request is not None:
@@ -2708,7 +2734,8 @@ class RobotManager(QObject):
                                  or local_request.decision.result() is not True):
                     raise RuntimeError(_t("站位复核未通过，未发送移动指令。"))
             else:
-                self._check_hold_motion(state, compact=compact_layout or column_plan is not None)
+                self._check_hold_motion(state, compact=compact_layout or column_plan is not None
+                                        or formation.get("require_avoidance", False))
 
         def buffered_poses():
             frames = state["review_frames"]
@@ -2725,9 +2752,9 @@ class RobotManager(QObject):
             until = loop.time() + _LOCAL_CONFIRMATION_S
             accepted_at = None
             previous = dict(state["pose_times"])
-            logger.info("本机近距微调等待单次确认 revision=%s request=%r", formation_revision, local_request)
+            logger.info("本机自动调整等待单次确认 revision=%s request=%r", formation_revision, local_request)
             self.relative_position_status.emit(
-                state["hold_id"], _t("等待本机确认本次低速微调，{seconds:g} 秒未确认将取消。", seconds=_LOCAL_CONFIRMATION_S))
+                state["hold_id"], _t("等待本机确认本次自动调整，{seconds:g} 秒未确认将取消。", seconds=_LOCAL_CONFIRMATION_S))
             state["pending_local_adjustment"] = local_request
             try:
                 self.local_adjustment_requested.emit(local_request)
@@ -2759,21 +2786,26 @@ class RobotManager(QObject):
         def check_local_frame(poses):
             current = slot_pose(relative_slot(poses[leader], poses[wing]))
             target = active_formation_slots[wing]
-            if not compact_path_ok((0., 0., 0.), current, target):
+            if compact_layout and not compact_path_ok((0., 0., 0.), current, target):
                 raise RuntimeError(_t("近距横排间距、朝向或所在侧不符，已停止整组移动。"))
+            if not compact_layout and math.hypot(*current[:2]) < DEFAULT_SPACING_M:
+                raise RuntimeError(_t("自动调整时中心距不足 80 cm，已停止整组移动。"))
             distance = 0. if straighten else math.dist(current[:2], target[:2])
             yaw = abs(math.remainder(current[2] - target[2], math.tau))
             if local_request is not None:
-                if distance > _LOCAL_ADJUSTMENT_LIMIT_M + 1e-9 or yaw > math.radians(ROW_YAW_LIMIT_DEG):
-                    raise RuntimeError(_t("站位变化超出本次低速微调范围，已停止整组移动。"))
+                # Keep the leader fixed. A compact row must stay on the
+                # confirmed segment. A regular layout may orbit the leader.
+                if compact_layout and (segment_distance(current, slot_pose(local_request.current), target)
+                                       > _COLUMN_TRACK_TOLERANCE_M or yaw > math.radians(ROW_YAW_LIMIT_DEG)):
+                    raise RuntimeError(_t("站位变化超出本次调整范围，已停止整组移动。"))
                 for rid in ids:
                     start = formation_start_poses[rid]
                     fixed = rid == leader or straighten
-                    limit = _FORMATION_ALIGN_POSITION_TOLERANCE_M if fixed else _LOCAL_ADJUSTMENT_LIMIT_M
-                    turn_limit = settled_yaw if rid == leader else math.radians(ROW_YAW_LIMIT_DEG)
-                    if (math.dist(poses[rid][:2], start[:2]) > limit + 1e-9
+                    turn_limit = settled_yaw if rid == leader else math.radians(
+                        ROW_YAW_LIMIT_DEG if compact_layout else local_request.turn_deg + 3.)
+                    if ((fixed and math.dist(poses[rid][:2], start[:2]) > _FORMATION_ALIGN_POSITION_TOLERANCE_M)
                             or abs(math.remainder(poses[rid][2] - start[2], math.tau)) > turn_limit):
-                        raise RuntimeError(_t("站位变化超出本次低速微调范围，已停止整组移动。"))
+                        raise RuntimeError(_t("站位变化超出本次调整范围，已停止整组移动。"))
             if settling is not None:
                 check_brake(poses, distance, yaw, local_at_target(current, target))
 
@@ -2821,10 +2853,8 @@ class RobotManager(QObject):
                     (slot[0], slot[1], 0.0, slot[2]))
                 for rid, slot in active_formation_slots.items()
             }
-            if compact_layout or column_plan is not None:
-                # Both legs require fresh feedback and verified avoidance,
-                # including while braking outside the compact corridor.
-                check_layout_motion()
+            # Re-check the same live authorization even while braking.
+            check_layout_motion()
             if column_plan is not None:
                 if state.get("paused") or state.get("input") is not None:
                     raise RuntimeError(_t("换列时基准、朝向或控制状态变化，已停止整组移动。"))
@@ -3171,7 +3201,7 @@ class RobotManager(QObject):
                     # An initial 79.9 cm pair can report 80.1 cm by the next
                     # tick. Preserve the close-row rules through the request.
                     compact_layout = len(ids) == 2 and (
-                        (not remote and (radius < DEFAULT_SPACING_M or formation.get("prompt_local")))
+                        (not remote and radius < DEFAULT_SPACING_M)
                         or any(min(math.dist(poses_now[rid][:2], reference_now[:2]), math.hypot(x, y))
                                < DEFAULT_SPACING_M for rid, (x, y, _) in active_formation_slots.items()))
                     # A 5 cm deadband swallows most of a 7 cm adjustment. Keep
@@ -3184,15 +3214,16 @@ class RobotManager(QObject):
                             for slot in active_formation_slots.values())):
                         brake_distance = _MCP_ALIGN_BRAKE_M
                         settled_distance = _MCP_ALIGN_POSITION_TOLERANCE_M
-                    if (remote or compact_layout) and formation.get("disable_avoidance"):
-                        raise RuntimeError(_t("MCP 移动要求所有设备的避障均已确认开启。") if remote else
-                                           _t("本次自动调整需要两台设备均已确认开启避障，请检查避障回读。"))
+                    prompt_local = not remote and len(ids) == 2 and formation.get("prompt_local")
+                    if (remote or compact_layout or prompt_local) and formation.get("disable_avoidance"):
+                        raise RuntimeError(_t("MCP 不能代为关闭设备避障。") if remote else
+                                           _t("自动调整不能代为关闭设备避障。"))
                     await set_formation_avoidance(bool(formation.get("disable_avoidance")))
                     if (state.get("formation_revision") != formation_revision
                             or state.get("formation_spec") is not formation or state.get("input")
                             or self._formation_cancelled(formation)):
                         continue
-                    if compact_layout and not remote and column_plan is None:
+                    if prompt_local or (compact_layout and not remote and column_plan is None):
                         # A stationary local check never acquires authority to
                         # move, even if the pair drifts out of tolerance later.
                         self._check_hold_context(state, compact=True)
@@ -3202,33 +3233,39 @@ class RobotManager(QObject):
                         review_only = local_at_target(slot_pose(current), slot_pose(target))
                         if review_only:
                             state["review_frames"] = deque(maxlen=128)
-                        elif formation.get("prompt_local") and self.receivers(self.local_adjustment_requested):
+                        elif prompt_local:
+                            if not self.receivers(self.local_adjustment_requested):
+                                raise RuntimeError(_t("本次自动调整需要在本机确认，未发送移动指令。"))
                             snapshots = tuple(self.avoidance_state(r) for r in ids)
-                            request = LocalAdjustmentRequest(tuple(ids), leader, current, target, straighten, snapshots)
-                            if request.eligible():
-                                local_request = request
-                                state["review_frames"] = deque(maxlen=128)
-                                if not await confirm_local_adjustment():
-                                    if (state.get("formation_spec") is formation
-                                            and not self._formation_cancelled(formation)):
-                                        state["formation_spec"] = None
-                                        state["formation_revision"] += 1
-                                        state["formation_result"] = "cancelled"
-                                        self.relative_position_status.emit(
-                                            state["hold_id"], _t("本次微调已取消，未发送移动指令。"))
-                                    logger.info("本机近距微调未获确认 revision=%s", formation_revision)
-                                    continue
-                                logger.info("本机近距微调已单次确认 revision=%s", formation_revision)
-                                strict_after_adjustment = True
-                                poses_now = map_poses(state["latest_poses"])
-                                reference_now = poses_now[leader]
-                                updated = relative_slot(reference_now, poses_now[wing])
-                                if not replace(request, current=updated).eligible():
-                                    raise RuntimeError(_t("确认期间站位已变化，请重新核对队形。"))
-                                review_only = local_at_target(slot_pose(updated), slot_pose(target))
-                            elif (any(s.local_confirmation_possible for s in snapshots)
-                                  and all(s.verified_on or s.local_confirmation_possible for s in snapshots)):
-                                raise RuntimeError(_t("本机微调仅限同侧横排，单次不超过 20 cm 和 15°。请核对站位和避障。"))
+                            local_request = LocalAdjustmentRequest(
+                                tuple(ids), leader, current, target, straighten, snapshots,
+                                column_plan=column_plan, compact=compact_layout)
+                            if not local_request.eligible():
+                                raise RuntimeError(_t("近距横排间距、朝向或所在侧不符，已停止整组移动。"))
+                            state["review_frames"] = deque(maxlen=128)
+                            if not await confirm_local_adjustment():
+                                if (state.get("formation_spec") is formation
+                                        and not self._formation_cancelled(formation)):
+                                    state["formation_spec"] = None
+                                    state["formation_revision"] += 1
+                                    state["formation_result"] = "cancelled"
+                                    self.relative_position_status.emit(
+                                        state["hold_id"], _t("本次自动调整已取消，未发送移动指令。"))
+                                logger.info("本机自动调整未获确认 revision=%s", formation_revision)
+                                continue
+                            logger.info("本机自动调整已单次确认 revision=%s", formation_revision)
+                            strict_after_adjustment = True
+                            poses_now = map_poses(state["latest_poses"])
+                            reference_now = poses_now[leader]
+                            updated = relative_slot(reference_now, poses_now[wing])
+                            if not replace(local_request, current=updated).eligible():
+                                raise RuntimeError(_t("确认期间站位已变化，请重新核对队形。"))
+                            if column_plan is not None:
+                                # Re-anchor the lateral leg to fresh telemetry after
+                                # confirmation, without changing the final target.
+                                column_plan = plan_column_transition(updated, target)
+                                active_formation_slots[wing] = slot_pose(column_plan.opening)
+                            review_only = local_at_target(slot_pose(updated), slot_pose(target))
                     check_layout_motion()
                     current_monotonic = time.monotonic()
                     now = loop.time()
@@ -3261,10 +3298,10 @@ class RobotManager(QObject):
                     # needs a turn, reserve the drift allowance INSIDE the
                     # final tolerance. Do not initiate a turn for an already
                     # aligned pair.
-                    close_turn = compact_layout and maximum_yaw > settled_yaw
+                    close_turn = (compact_layout or local_request is not None) and maximum_yaw > settled_yaw
                     brake_yaw = (_MCP_ALIGN_BRAKE_RAD if remote else
                                  settled_yaw - _FORMATION_SETTLE_DRIFT_RAD if close_turn else settled_yaw)
-                    review_stop = remote or compact_layout
+                    review_stop = remote or compact_layout or local_request is not None or review_only
                     settle_span = .40 if review_stop else _FORMATION_SETTLE_S
                     short_turn = close_turn and maximum_distance <= brake_distance
                     short_shift = (compact_layout and not straighten
@@ -3281,7 +3318,7 @@ class RobotManager(QObject):
                             lateral_axis = outward_axis(reference_now, poses_now[wing], initial_targets[wing])
                     stall_limit = _FORMATION_ALIGN_STALL_S
                     progress_step = .01
-                    if remote or short_turn or short_shift or column_plan is not None:
+                    if remote or short_turn or short_shift or column_plan is not None or local_request is not None:
                         stall_limit = min(stall_limit, _MCP_ALIGN_STALL_S)
                         progress_step = .004
                     # Actual Go2 velocity can be far below the command value
@@ -3323,14 +3360,14 @@ class RobotManager(QObject):
                             state["hold_id"], _t("已在目标容差内，正在静止复核双机站位。"))
                     elif local_request is not None:
                         self.relative_position_status.emit(
-                            state["hold_id"], _t("仅本次低速微调，请现场看护，可随时停止移动。"))
+                            state["hold_id"], _t("仅本次低速调整，请现场看护，可随时停止移动。"))
                     else:
                         self.relative_position_status.emit(
                             state["hold_id"],
                             _t("正在按队形自动调整（相对位置保持的普通修正已暂停），机器人会低速移动。"))
                     idle_since = None
                     idle_poses = None
-                if column_plan is not None or review_only or local_request is not None:
+                if column_plan is not None or review_only or local_request is not None or formation.get("require_avoidance"):
                     check_layout_motion()
                 recovery = [robot for robot in state["robots"] if robot.needs_recovery]
                 if recovery:
@@ -3508,7 +3545,7 @@ class RobotManager(QObject):
                     if column_plan is not None and compact_layout:
                         # One request and one motion lease span both legs. Do
                         # not mark aligned, rebase the hold or schedule a retry.
-                        self._check_hold_motion(state, compact=True)
+                        check_layout_motion(dispatch=True)
                         live = relative_slot(reference_pose, poses[wing])
                         if (live.left_m * column_plan.opening.left_m <= 0
                                 or abs(live.left_m) < DEFAULT_SPACING_M + _FORMATION_ORBIT_CLEARANCE_MARGIN_M):
@@ -3530,7 +3567,7 @@ class RobotManager(QObject):
                         leader: (poses[leader][0], poses[leader][1], 0.0, poses[leader][2])
                     }
                     offsets.update({
-                        rid: (*poses[rid][:2], 0.0, poses[rid][2]) if compact_layout or column_plan is not None
+                        rid: (*poses[rid][:2], 0.0, poses[rid][2]) if compact_layout or (review_stop and not remote)
                         else (target[0], target[1], 0.0, target[2])
                         for rid, target in targets.items()
                     })
@@ -3567,7 +3604,7 @@ class RobotManager(QObject):
                     elif local_request is not None and straighten:
                         message = _t("本次摆正已完成，朝向差 {yaw:.1f}°。", yaw=math.degrees(maximum_yaw))
                     elif local_request is not None:
-                        message = _t("本次微调已完成。位置误差 {cm:.1f} cm，朝向差 {yaw:.1f}°。",
+                        message = _t("本次调整已完成。位置误差 {cm:.1f} cm，朝向差 {yaw:.1f}°。",
                                      cm=maximum_distance * 100, yaw=math.degrees(maximum_yaw))
                     else:
                         message = (_t("自动摆正完成，已建立新的队形。") if straighten
@@ -3672,7 +3709,7 @@ class RobotManager(QObject):
                             budget = (closest_pair[2] - DEFAULT_SPACING_M - .02) / .40
                             if budget <= 0.:
                                 raise RuntimeError(_t("绕行路径净空不足，已停止换列。"))
-                            speed = min(_COLUMN_ORBIT_SPEED_MPS, budget)
+                            speed = min(COLUMN_ORBIT_SPEED_MPS, budget)
                             commands[rid] = formation_velocity(
                                 poses[rid], target, position_tolerance=(
                                     brake_distance if final else _FORMATION_WAYPOINT_TOLERANCE_M),
@@ -3700,10 +3737,10 @@ class RobotManager(QObject):
                         poses[rid], target,
                         position_tolerance=brake_distance if direct_target else _FORMATION_WAYPOINT_TOLERANCE_M,
                         yaw_tolerance=math.radians(1.) if approach else brake_yaw,
-                        max_speed=(CLOSE_SPEED_MPS if compact_layout else
+                        max_speed=(CLOSE_SPEED_MPS if compact_layout or local_request is not None else
                                    _MCP_MAX_SPEED_MPS if remote else _FORMATION_ALIGN_SPEED_MPS),
-                        min_speed=0. if compact_layout or remote else _FORMATION_ALIGN_MIN_SPEED_MPS,
-                        max_yaw_rate=(CLOSE_YAW_RATE if compact_layout else
+                        min_speed=0. if review_stop else _FORMATION_ALIGN_MIN_SPEED_MPS,
+                        max_yaw_rate=(CLOSE_YAW_RATE if compact_layout or local_request is not None else
                                       _MCP_MAX_YAW_RATE if remote else _FORMATION_ALIGN_YAW_RATE_RAD_S),
                     )
                     final_distance = math.dist(poses[rid][:2], targets[rid][:2])

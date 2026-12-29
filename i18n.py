@@ -90,6 +90,19 @@ _EN: dict[str, str] = {
     "新令牌": "New token",
     "留空沿用或自动生成": "Leave blank to reuse or generate",
     "允许实机控制和写入设备配置（仅本次）": "Allow robot control and preset edits this session",
+    "避障关闭或未知时仍允许双机移动（仅本次）":
+        "Allow pair motion with avoidance off or unknown (this session only)",
+    "避障关闭或未知时仍允许双机移动（仅下次启动）":
+        "Allow pair motion with avoidance off or unknown (next start only)",
+    "当前服务允许在避障关闭或未知时进行双机移动。":
+        "Current session allows pair motion with avoidance off or unknown.",
+    "当前服务未授权在避障关闭或未知时进行双机移动。":
+        "Current session blocks pair motion with avoidance off or unknown.",
+    "请先允许实机控制。关闭 MCP 或本地接管后，此授权失效。":
+        "Enable robot control first. Stopping MCP or taking over revokes this permission.",
+    "此授权不会更改设备避障开关。请确认路线畅通，全程现场看护并准备紧急停止。":
+        "This leaves the robots' avoidance switches unchanged. Check the path, stay on site and be ready to use Emergency stop.",
+    "MCP 控制权限设置无效": "Invalid MCP control permissions",
     "关闭 MCP": "Stop MCP",
     "开启 MCP": "Start MCP",
     "应用并重启 MCP": "Apply and restart MCP",
@@ -441,11 +454,23 @@ _EN: dict[str, str] = {
     "{name}（基准）": "{name} (reference)",
     "{name}（目标）": "{name} (target)",
     "目标站位": "Target slots",
-    "本机确认低速微调": "Confirm low-speed adjustment on this computer",
+    "本机确认队形调整": "Confirm formation adjustment on this computer",
+    "双机队形排布": "Position the pair",
+    "到目标的直线距离 {distance:.1f} cm   ·   朝向偏差 {yaw:.1f}°":
+        "Straight-line distance to target {distance:.1f} cm   ·   Heading error {yaw:.1f}°",
+    "目标站位（相对基准）\n{position}   ·   朝向 {yaw:.1f}°":
+        "Target relative to the reference\n{position}   ·   Heading {yaw:.1f}°",
+    "前方 {n:.1f} cm": "{n:.1f} cm ahead",
+    "后方 {n:.1f} cm": "{n:.1f} cm behind",
+    "左侧 {n:.1f} cm": "{n:.1f} cm left",
+    "右侧 {n:.1f} cm": "{n:.1f} cm right",
+    "基准正前方 {n:g} cm": "{n:g} cm directly ahead of the reference",
+    "基准正后方 {n:g} cm": "{n:g} cm directly behind the reference",
+    "起点（相对基准）  {start}\n目标  {goal}": "Start relative to reference   {start}\nTarget   {goal}",
     "仅摆正方向": "Align heading only",
     "跟随机原地调整   ·   朝向偏差 {yaw:.1f}°":
         "Turn the follower in place   ·   Heading error {yaw:.1f}°",
-    "同侧横排微调": "Adjust the row on the same side",
+    "同侧横排调整": "Adjust the row on the same side",
     "跟随机距目标 {distance:.1f} cm   ·   朝向偏差 {yaw:.1f}°":
         "Target distance {distance:.1f} cm   ·   Heading error {yaw:.1f}°",
     "前进 {n:.1f} cm": "forward {n:.1f} cm",
@@ -457,13 +482,22 @@ _EN: dict[str, str] = {
     "目标修正量（按基准机方向）\n{changes}": "Target correction in the reference frame\n{changes}",
     "角色": "Role",
     "基准（原地）": "Reference",
-    "跟随（微调）": "Follower",
+    "跟随机": "Follower",
+    "开启（与请求不符，未核验）": "On (request mismatch, unverified)",
+    "已关闭（与请求不符）": "Off (request mismatch)",
+    "未知（等待读回）": "Unknown (pending)",
+    "未知（不支持回读）": "Unknown (read-back unsupported)",
+    "限速   外移 {speed:g} cm/s   ·   绕行 {orbit:g} cm/s   ·   转向 {rate:g}°/s":
+        "Speed limits   Move out {speed:g} cm/s   ·   Arc {orbit:g} cm/s   ·   Turn {rate:g}°/s",
     "限速   平移 {speed:g} cm/s   ·   转向 {rate:g}°/s":
         "Speed limits   Move {speed:g} cm/s   ·   Turn {rate:g}°/s",
     "不能依赖设备避障。请在现场核对两机周围和沿途净空。\n请全程看护，随时准备停止移动。":
         "Do not rely on obstacle avoidance. Check clearance around both robots and along the path on site. Stay ready to stop movement.",
     "仅本次有效": "This time only",
-    "确认微调": "Confirm adjustment",
+    "仅本次路线有效": "This route only",
+    "确认全程换列": "Confirm entire route",
+    "确认摆正": "Confirm alignment",
+    "确认排布": "Confirm positioning",
     "↑ 前    ← 左": "↑ Front    ← Left",
     "起点": "Start",
     "外移停稳": "Stop and check",
@@ -472,11 +506,11 @@ _EN: dict[str, str] = {
     "按队形自动调整": "Apply formation",
     "队形参数无效": "Invalid formation",
     "当前中心距 {distance:.1f} cm   ·   朝向差 {yaw:.1f}°   ·   预计行程 {travel:.0f} cm\n"
-    "先沿原侧外移至横向间距 {opening:.0f} cm，停稳复核后沿虚线绕行入列。\n"
-    "请确认两机避障已开启并核对沿途净空。可用「停止移动」中断。":
+    "先沿原侧外移至横向间距 {opening:.0f} cm，停稳复核后沿虚线绕行入列。":
         "Current spacing {distance:.1f} cm   ·   Heading gap {yaw:.1f}°   ·   Estimated route {travel:.0f} cm\n"
-        "Move out to {opening:.0f} cm lateral spacing, stop for checks, then follow the dashed arc.\n"
-        "Check the entire path and verify obstacle avoidance on both robots. Use Stop movement to interrupt.",
+        "Move out to {opening:.0f} cm lateral spacing, stop for checks, then follow the dashed arc.",
+    "请核对全程净空。避障未确认开启时，需在本机确认本次路线。可用「停止移动」中断。":
+        "Check clearance along the entire route. If obstacle avoidance is off or unverified, confirm the route locally. Use Stop movement to interrupt.",
     "当前朝向差 {yaw:.1f}°，超出近距上限 {limit:.0f}°。请先人工核对两机站位和朝向。":
         "The current heading difference of {yaw:.1f}° exceeds the {limit:.0f}° close-range limit. "
         "Check both positions and headings on site.",
@@ -523,10 +557,18 @@ _EN: dict[str, str] = {
         "Obstacle avoidance stays unchanged. Check the surroundings.\nThe robots will turn slowly. Continue?",
     "队形位姿过期或不同步，已停止整组移动。": "Stale or unsynchronized poses. Group movement stopped.",
     "MCP 移动要求所有设备的避障均已确认开启。": "MCP motion requires verified obstacle avoidance on all devices.",
-    "「{name}」的避障已关闭。本次自动调整要求两台设备均确认开启避障。":
-        "Obstacle avoidance is off on {name}. This automatic adjustment requires verified avoidance on both robots.",
-    "本次自动调整需要两台设备均已确认开启避障，请检查避障回读。":
-        "Check the read-back. This automatic adjustment requires verified avoidance on both robots.",
+    "MCP 不能代为关闭设备避障。": "MCP cannot turn off obstacle avoidance on the robots.",
+    "「{name}」的避障已关闭，请在本机重新发起并确认本次调整。":
+        "Avoidance is off on {name}. Start the adjustment again and confirm it on the desktop.",
+    "避障未确认开启，请在本机重新发起并确认本次调整。":
+        "Avoidance is unconfirmed. Start the adjustment again and confirm it on the desktop.",
+    "MCP 控制中 · 允许避障关闭或未知时双机移动":
+        "MCP in control · Pair motion allowed with avoidance off or unknown",
+    "本次自动调整需要在本机确认，未发送移动指令。":
+        "Local confirmation is required. No movement commands sent.",
+    "自动调整不能代为关闭设备避障。": "Automatic adjustments cannot disable obstacle avoidance.",
+    "自动调整时中心距不足 80 cm，已停止整组移动。":
+        "Centre spacing dropped below 80 cm. Group movement stopped.",
     "请在本机确认设备已恢复站立后重新启动保持。": "Confirm standing locally, then restart the hold.",
     "实时站位已变化，目标超出 MCP 调整范围。": "Updated positions exceed the MCP adjustment limits.",
     "摆正时设备间距不足，已停止整组移动。": "Insufficient clearance during alignment. Group movement stopped.",
@@ -550,24 +592,22 @@ _EN: dict[str, str] = {
     "站位复核通过，已在目标容差内，未发送移动指令。":
         "Both positions verified within tolerance. No movement commands sent.",
     "站位复核未通过，未发送移动指令。": "Position check failed. No movement commands sent.",
-    "等待本机确认本次低速微调，{seconds:g} 秒未确认将取消。":
+    "等待本机确认本次自动调整，{seconds:g} 秒未确认将取消。":
         "Waiting for local confirmation. The adjustment will be cancelled after {seconds:g} seconds.",
-    "仅本次低速微调，请现场看护，可随时停止移动。":
+    "仅本次低速调整，请现场看护，可随时停止移动。":
         "One low-speed adjustment in progress. Supervise on site and use Stop movement to interrupt.",
-    "本次微调已取消，未发送移动指令。": "Adjustment cancelled. No movement commands sent.",
+    "本次自动调整已取消，未发送移动指令。": "Adjustment cancelled. No movement commands sent.",
     "本次摆正已完成，朝向差 {yaw:.1f}°。": "Headings aligned. Remaining difference {yaw:.1f}°.",
     "避障未确认开启，手动保持驾驶时请留意周围障碍。":
         " Avoidance is unconfirmed. Watch for obstacles while driving in formation.",
-    "本次微调已完成。位置误差 {cm:.1f} cm，朝向差 {yaw:.1f}°。":
+    "本次调整已完成。位置误差 {cm:.1f} cm，朝向差 {yaw:.1f}°。":
         "Adjustment complete. Position error {cm:.1f} cm, heading error {yaw:.1f}°.",
-    "避障状态已变化，本次微调确认已失效。":
+    "避障状态已变化，本次调整确认已失效。":
         "Obstacle avoidance changed. The confirmation for this adjustment has expired.",
     "确认期间站位已变化，请重新核对队形。":
         "Positions changed while awaiting confirmation. Check the formation again.",
-    "站位变化超出本次低速微调范围，已停止整组移动。":
+    "站位变化超出本次调整范围，已停止整组移动。":
         "The robots moved outside the confirmed adjustment limits. Group movement stopped.",
-    "本机微调仅限同侧横排，单次不超过 20 cm 和 15°。请核对站位和避障。":
-        "Local corrections require a same-side row and are limited to 20 cm and 15°. Check positions and avoidance.",
     "自动摆正完成，已建立新的队形。": "Headings aligned. Holding the new formation.",
     "排布完成，已建立新的队形。": "Layout complete. Holding the new formation.",
     "点云校准": "Calibrate point clouds",

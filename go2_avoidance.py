@@ -23,10 +23,9 @@ class AvoidanceState:
 
     @property
     def local_confirmation_possible(self):
-        # A pending change, rejected request or broken transport is not
-        # equivalent to an explicit off reading or a switch service timeout.
-        return ((self.status in ("verified", "mismatch") and self.actual is False)
-                or (self.status == "error" and self.actual is None and self.timed_out))
+        # An unknown switch state is not a loss of the robot connection.
+        # The control loop checks that connection and fresh poses separately.
+        return self.status != "disconnected" and not self.verified_on
 
 
 class AvoidanceSession:

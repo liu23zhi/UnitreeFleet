@@ -8,12 +8,13 @@ from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
     QComboBox, QDialog, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QMessageBox, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from formation_layout import (
     CLOSE_SPEED_MPS,
     CLOSE_YAW_RATE,
+    COLUMN_ORBIT_SPEED_MPS,
     DEFAULT_SPACING_M,
     MAX_LAYOUT_OFFSET_M,
     MIN_CENTER_CLEARANCE_M,
@@ -45,16 +46,53 @@ _PRESET_LABELS = (
 )
 
 
+def _column_summary(plan):
+    start = plan.path[0]
+    return tr(
+        "当前中心距 {distance:.1f} cm   ·   朝向差 {yaw:.1f}°   ·   预计行程 {travel:.0f} cm\n"
+        "先沿原侧外移至横向间距 {opening:.0f} cm，停稳复核后沿虚线绕行入列。",
+        distance=math.hypot(start.forward_m, start.left_m) * _CM_PER_M,
+        yaw=abs(start.yaw_deg),
+        travel=plan.length_m * _CM_PER_M,
+        opening=abs(plan.opening.left_m) * _CM_PER_M)
+
+
+def _position_text(slot):
+    axes = ((slot.forward_m, "前方 {n:.1f} cm", "后方 {n:.1f} cm"),
+            (slot.left_m, "左侧 {n:.1f} cm", "右侧 {n:.1f} cm"))
+    return tr("、").join(tr(positive if value > 0 else negative, n=abs(value) * _CM_PER_M)
+                        for value, positive, negative in axes if round(value * _CM_PER_M, 1))
+
+
+def _adjustment_readback(state):
+    if state.status == "mismatch" and type(state.actual) is bool:
+        return tr("开启（与请求不符，未核验）") if state.actual else tr("已关闭（与请求不符）")
+    if state.status == "verified" and type(state.actual) is bool:
+        return tr("已开启") if state.actual else tr("已关闭")
+    if state.status == "error" and state.timed_out:
+        return tr("未知（超时）")
+    if state.status == "pending":
+        return tr("未知（等待读回）")
+    if state.status == "unsupported":
+        return tr("未知（不支持回读）")
+    return tr("未知")
+
+
 class LocalAdjustmentDialog(QDialog):
     """Display one snapshot. The caller owns cancellation and the decision."""
 
     def __init__(self, request, names, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(tr("本机确认低速微调"))
+        self.setWindowTitle(tr("本机确认队形调整"))
         self.ensurePolished()
-        root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(10)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        body = QWidget()
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+        layout.addWidget(body)
 
         def label(text, style="", *, wrap=False):
             widget = QLabel(text)
@@ -64,30 +102,44 @@ class LocalAdjustmentDialog(QDialog):
                 widget.setStyleSheet(style)
             return widget
 
-        if request.straighten:
+        plan = request.column_plan
+        self._preview = None
+        if plan:
+            action = tr("分段转为纵列")
+            confirm = tr("确认全程换列")
+            end = plan.path[-1]
+            goal = tr("基准正前方 {n:g} cm" if end.forward_m > 0 else "基准正后方 {n:g} cm",
+                      n=abs(end.forward_m) * _CM_PER_M)
+            summary = tr("起点（相对基准）  {start}\n目标  {goal}",
+                         start=_position_text(plan.path[0]), goal=goal)
+        elif request.straighten:
             action = tr("仅摆正方向")
+            confirm = tr("确认摆正")
             summary = tr("跟随机原地调整   ·   朝向偏差 {yaw:.1f}°", yaw=request.turn_deg)
-        else:
-            action = tr("同侧横排微调")
+        elif request.compact:
+            action = tr("同侧横排调整")
+            confirm = tr("确认排布")
             summary = tr("跟随机距目标 {distance:.1f} cm   ·   朝向偏差 {yaw:.1f}°",
+                         distance=request.distance_m * _CM_PER_M, yaw=request.turn_deg)
+        else:
+            action = tr("双机队形排布")
+            confirm = tr("确认排布")
+            summary = tr("到目标的直线距离 {distance:.1f} cm   ·   朝向偏差 {yaw:.1f}°",
                          distance=request.distance_m * _CM_PER_M, yaw=request.turn_deg)
         heading_px = round(self.fontMetrics().height() * .85)
         root.addWidget(label(action, f"font-size: {heading_px}px; font-weight: bold;", wrap=True))
         root.addWidget(label(summary, wrap=True))
-        current, target = request.current, request.target
-        shifts = []
-        if not request.straighten:
-            shifts.extend((
-                ((target.forward_m - current.forward_m) * _CM_PER_M, "前进 {n:.1f} cm", "后退 {n:.1f} cm"),
-                ((target.left_m - current.left_m) * _CM_PER_M, "左移 {n:.1f} cm", "右移 {n:.1f} cm"),
-            ))
-        shifts.append((math.remainder(target.yaw_deg - current.yaw_deg, 360.),
-                       "向左转 {n:.1f}°", "向右转 {n:.1f}°"))
-        changes = [tr(positive if delta > 0 else negative, n=abs(delta))
-                   for delta, positive, negative in shifts if round(delta, 1)]
-        if changes:
-            root.addWidget(label(tr("目标修正量（按基准机方向）\n{changes}", changes=tr("、").join(changes)),
-                                 "color: #89b4fa;", wrap=True))
+        if plan:
+            self._preview = FormationPreview(self)
+            slots = {rid: FormationSlot(0., 0., 0.) if rid == request.reference_id else end
+                     for rid in request.robot_ids}
+            self._preview.set_slots(slots, names, request.reference_id, transition=plan)
+            root.addWidget(self._preview)
+            root.addWidget(label(_column_summary(plan), "color: #94e2d5;", wrap=True))
+        else:
+            details = self._target_details(request)
+            if details:
+                root.addWidget(label(details, "color: #89b4fa;", wrap=True))
 
         devices = QFrame()
         devices.setStyleSheet("QFrame { color: #cdd6f4; background: #181825; border-radius: 5px; }")
@@ -99,46 +151,77 @@ class LocalAdjustmentDialog(QDialog):
             grid.addWidget(label(tr(title), "color: #a6adc8;", wrap=True), 0, col)
         snapshots = dict(zip(request.robot_ids, request.avoidance, strict=True))
         for row, rid in enumerate(sorted(snapshots, key=lambda r: r != request.reference_id), 1):
-            role = tr("基准（原地）") if rid == request.reference_id else tr("跟随（微调）")
+            role = tr("基准（原地）") if rid == request.reference_id else tr("跟随机")
             state = snapshots[rid]
-            if state.status in ("verified", "mismatch") and type(state.actual) is bool:
-                actual = tr("已开启") if state.actual else tr("已关闭")
-            elif state.status == "error" and state.timed_out:
-                actual = tr("未知（超时）")
-            else:
-                actual = tr("未知")
+            actual = _adjustment_readback(state)
             color = "#94e2d5" if state.verified_on else "#fab387"
             grid.addWidget(label(role, wrap=True), row, 0)
             grid.addWidget(label(names.get(rid, rid), wrap=True), row, 1)
             grid.addWidget(label(actual, f"color: {color}; font-weight: bold;", wrap=True), row, 2)
         root.addWidget(devices)
-        root.addWidget(label(tr(
-            "限速   平移 {speed:g} cm/s   ·   转向 {rate:g}°/s",
-            speed=CLOSE_SPEED_MPS * _CM_PER_M, rate=math.degrees(CLOSE_YAW_RATE)), wrap=True))
-        root.addWidget(label(tr(
+        limits = tr("限速   外移 {speed:g} cm/s   ·   绕行 {orbit:g} cm/s   ·   转向 {rate:g}°/s"
+                    if plan else "限速   平移 {speed:g} cm/s   ·   转向 {rate:g}°/s",
+                    speed=CLOSE_SPEED_MPS * _CM_PER_M, orbit=COLUMN_ORBIT_SPEED_MPS * _CM_PER_M,
+                    rate=math.degrees(CLOSE_YAW_RATE))
+        root.addWidget(label(limits, wrap=True))
+        layout.addWidget(label(tr(
             "不能依赖设备避障。请在现场核对两机周围和沿途净空。\n请全程看护，随时准备停止移动。"),
             "color: #fab387;", wrap=True))
 
         buttons = QHBoxLayout()
-        buttons.addWidget(label(tr("仅本次有效"), "color: #a6adc8;", wrap=True))
+        buttons.addWidget(label(tr("仅本次路线有效" if plan else "仅本次有效"), "color: #a6adc8;", wrap=True))
         buttons.addStretch()
         self._cancel_btn = QPushButton(tr("取消"))
         self._cancel_btn.setDefault(True)
         self._cancel_btn.clicked.connect(self.reject)
         buttons.addWidget(self._cancel_btn)
-        self._confirm_btn = QPushButton(tr("确认微调"))
+        self._confirm_btn = QPushButton(confirm)
         # Return defaults to cancel. Space is the fleet stop key, so a
         # focused button must never interpret it as motion approval.
         self._confirm_btn.setAutoDefault(False)
         self._confirm_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._confirm_btn.clicked.connect(self.accept)
         buttons.addWidget(self._confirm_btn)
-        root.addLayout(buttons)
+        layout.addLayout(buttons)
         self._cancel_btn.setFocus()
         # QDialog's automatic size can be capped at two thirds of the
         # screen without recalculating wrapped labels for the narrower width.
-        width = min(max(440, self.fontMetrics().height() * 24), self.screen().availableGeometry().width() - 32)
-        self.resize(width, root.totalHeightForWidth(width))
+        screen = self.screen().availableGeometry()
+        width = min(max(520 if plan else 440, self.fontMetrics().height() * 24), screen.width() - 32)
+        height = layout.totalHeightForWidth(width)
+        if height > screen.height() - 64:
+            # On short screens show the read-backs before the plot and keep
+            # the warning and cancel button outside the scrolling area.
+            if plan:
+                root.insertWidget(1, devices)
+                root.addWidget(self._preview)
+            scroll = QScrollArea()
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setWidgetResizable(True)
+            layout.replaceWidget(body, scroll)
+            scroll.setWidget(body)
+            height = screen.height() - 64
+        self.resize(width, height)
+
+    @staticmethod
+    def _target_details(request):
+        current, target = request.current, request.target
+        if not request.straighten and not request.compact:
+            return tr("目标站位（相对基准）\n{position}   ·   朝向 {yaw:.1f}°",
+                      position=_position_text(target), yaw=target.yaw_deg)
+        shifts = []
+        if not request.straighten:
+            shifts.extend((
+                ((target.forward_m - current.forward_m) * _CM_PER_M, "前进 {n:.1f} cm", "后退 {n:.1f} cm"),
+                ((target.left_m - current.left_m) * _CM_PER_M, "左移 {n:.1f} cm", "右移 {n:.1f} cm"),
+            ))
+        shifts.append((math.remainder(target.yaw_deg - current.yaw_deg, 360.),
+                       "向左转 {n:.1f}°", "向右转 {n:.1f}°"))
+        changes = [tr(positive if delta > 0 else negative, n=abs(delta))
+                   for delta, positive, negative in shifts if round(delta, 1)]
+        if not changes:
+            return ""
+        return tr("目标修正量（按基准机方向）\n{changes}", changes=tr("、").join(changes))
 
 
 class FormationPreview(QWidget):
@@ -522,15 +605,8 @@ class FormationLayoutDialog(QDialog):
         warning, plan = self._layout_check(slots)
         self._preview.set_slots(slots, self._names, self._reference_id, transition=plan)
         if plan:
-            start = plan.path[0]
-            self._route_summary.setText(tr(
-                "当前中心距 {distance:.1f} cm   ·   朝向差 {yaw:.1f}°   ·   预计行程 {travel:.0f} cm\n"
-                "先沿原侧外移至横向间距 {opening:.0f} cm，停稳复核后沿虚线绕行入列。\n"
-                "请确认两机避障已开启并核对沿途净空。可用「停止移动」中断。",
-                distance=math.hypot(start.forward_m, start.left_m) * _CM_PER_M,
-                yaw=abs(start.yaw_deg),
-                travel=plan.length_m * _CM_PER_M,
-                opening=abs(plan.opening.left_m) * _CM_PER_M))
+            self._route_summary.setText(_column_summary(plan) + "\n" + tr(
+                "请核对全程净空。避障未确认开启时，需在本机确认本次路线。可用「停止移动」中断。"))
         else:
             self._route_summary.clear()
         self._route_summary.setVisible(plan is not None)

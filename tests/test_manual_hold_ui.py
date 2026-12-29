@@ -318,7 +318,7 @@ class ManualHoldUiTests(unittest.TestCase):
             slots.side_effect = [current, current]
             self.panel._open_formation_layout_dialog()
             move.assert_called_once_with(self.ids, layout=layout, straighten=False,
-                                         disable_avoidance=False)
+                                         disable_avoidance=False, prompt_local=True)
 
     def test_column_preview_is_forwarded_only_for_a_still_eligible_pair(self):
         hold = self._checked_hold()
@@ -344,7 +344,7 @@ class ManualHoldUiTests(unittest.TestCase):
             slots.side_effect = [current, current]
             self.panel._open_formation_layout_dialog()
             move.assert_called_once_with(self.ids, layout=layout, straighten=False,
-                                         disable_avoidance=False, column_start=start)
+                                         disable_avoidance=False, column_start=start, prompt_local=True)
 
     def test_released_stick_does_not_keep_braking_a_new_formation(self):
         hold = self._checked_hold()
@@ -406,9 +406,9 @@ class ManualHoldUiTests(unittest.TestCase):
             self.assertTrue(start.call_args.kwargs["prompt_local"])
             start.return_value.set_result("manual")
             self.assertTrue(self.panel._start_manual_formation(layout={}, column_start=FormationSlot(0., .67, 0.)))
-            self.assertNotIn("prompt_local", start.call_args.kwargs)
+            self.assertTrue(start.call_args.kwargs["prompt_local"])
             self.assertTrue(self.panel._start_manual_formation(layout={}, prompt_local=False))
-            self.assertNotIn("prompt_local", start.call_args.kwargs)
+            self.assertIs(start.call_args.kwargs["prompt_local"], False)
 
     def test_editor_losing_hold_does_not_start_or_cancel_the_new_session(self):
         hold = self._checked_hold()
@@ -431,7 +431,8 @@ class ManualHoldUiTests(unittest.TestCase):
         def reconnect(*args):
             self.manager.robots["follower"].conn = _FakeRobot("follower")
             return QMessageBox.StandardButton.Yes
-        with (patch("main_window.QMessageBox.question", side_effect=reconnect),
+        with (patch.object(self.manager, "avoidance_state", return_value=AvoidanceState(True, True, "verified")),
+              patch("main_window.QMessageBox.question", side_effect=reconnect),
               patch.object(self.panel, "_start_manual_formation") as start,
               patch.object(self.panel, "_open_mapping_dialog") as open_map):
             self.panel._auto_straighten()
@@ -458,18 +459,18 @@ class ManualHoldUiTests(unittest.TestCase):
     def test_auto_straighten_without_calibration_opens_calibration_then_continues(self):
         with patch.object(self.panel, "_open_mapping_dialog") as open_map, \
                 patch.object(self.panel, "_start_manual_formation") as start, \
-                patch("main_window.QMessageBox.question",
-                      return_value=QMessageBox.StandardButton.Yes):
+                patch("main_window.QMessageBox.question") as question:
             self.panel._auto_straighten()
             open_map.assert_called_once()
-            self.assertEqual(self.panel._pending_formation, "straighten")
+            self.assertEqual(self.panel._pending_formation, "review_straighten")
             self.assertFalse(self.panel._manual_hold_check.isChecked())
 
             self.manager.set_ground_alignment(
                 "reference", self.transforms, self.frames)
             self.panel._on_ground_alignment_confirmed(
                 "reference", None, self.transforms, self.frames)
-            start.assert_called_once_with(straighten=True)
+            start.assert_called_once_with(straighten=True, prompt_local=True)
+            question.assert_not_called()
 
     def test_layout_without_calibration_opens_calibration_then_layout_editor(self):
         open_layout = self.panel._open_formation_layout_dialog
@@ -501,7 +502,7 @@ class ManualHoldUiTests(unittest.TestCase):
 
         self.assertTrue(self.panel._manual_hold_check.isChecked())
         start.assert_called_once_with(self.ids, layout=None, straighten=True,
-                                      disable_avoidance=False)
+                                      disable_avoidance=False, prompt_local=True)
         hold.assert_not_called()
         self.assertIs(self.panel._manual_hold_future, startup)
         startup.set_result("manual")
@@ -517,7 +518,7 @@ class ManualHoldUiTests(unittest.TestCase):
                           return_value=startup) as start:
             self.panel._start_manual_formation(layout=layout)
         start.assert_called_once_with(self.ids, layout=layout, straighten=False,
-                                      disable_avoidance=False)
+                                      disable_avoidance=False, prompt_local=True)
         startup.set_result("manual")
 
     def test_dance_action_restores_pre_dance_formation_after_pause(self):

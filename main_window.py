@@ -2012,7 +2012,9 @@ class ControlPanel(QWidget):
         self._pending_formation = None
         logger.info("主界面校准确认后继续挂起队形动作 pending=%r devices=%s",
                     pending, self._robot_ids)
-        if pending == "straighten":
+        if pending == "review_straighten":
+            self._auto_straighten()
+        elif pending == "straighten":
             self._start_manual_formation(straighten=True)
         elif pending == "layout":
             self._open_formation_layout_dialog()
@@ -2516,6 +2518,14 @@ class ControlPanel(QWidget):
             self._manual_hold_status.setText(tr("保持任务正在启动，请稍后再试"))
             return
         ids = list(self._robot_ids)
+        if self._needs_local_adjustment_confirmation():
+            # Ask once with live headings and per-device read-back, after
+            # calibration. Do not stack a generic question on top of it.
+            if self._mgr.can_hold_manual_relative_position(ids):
+                self._start_manual_formation(straighten=True, prompt_local=True)
+            else:
+                self._queue_formation_after_calibration("review_straighten")
+            return
         hold = self._mgr._manual_hold_state
         connections = [getattr(self._mgr.get_robot(rid), "conn", None) for rid in ids]
         reply = QMessageBox.question(
@@ -2571,8 +2581,12 @@ class ControlPanel(QWidget):
         timer.start()
         dialog.open()
 
+    def _needs_local_adjustment_confirmation(self):
+        return len(self._robot_ids) == 2 and any(
+            not self._mgr.avoidance_state(rid).verified_on for rid in self._robot_ids)
+
     def _start_manual_formation(self, *, layout=None, straighten=False, column_start=None,
-                                prompt_local=True) -> bool:
+                                prompt_local=None) -> bool:
         if not self.isEnabled():
             return False
         self.manual_control_requested.emit()
@@ -2603,10 +2617,10 @@ class ControlPanel(QWidget):
                 self._manual_hold_check.setChecked(True)
         try:
             options = {"column_start": column_start} if column_start is not None else {}
-            if (prompt_local and column_start is None and len(self._robot_ids) == 2
-                    and any(self._mgr.avoidance_state(rid).local_confirmation_possible
-                            for rid in self._robot_ids)):
-                options["prompt_local"] = True
+            if prompt_local is None:
+                prompt_local = self._needs_local_adjustment_confirmation()
+            if len(self._robot_ids) == 2:
+                options["prompt_local"] = prompt_local
             self._manual_hold_future = self._mgr.start_manual_formation(
                 self._robot_ids, layout=layout, straighten=straighten,
                 disable_avoidance=False, **options)
@@ -3008,6 +3022,7 @@ class MainWindow(QMainWindow):
         details = QVBoxLayout()
         details.setSpacing(2)
         self._mcp_title = QLabel()
+        self._mcp_title.setWordWrap(True)
         self._mcp_title.setStyleSheet("font-size:16px; font-weight:bold; color:#cdd6f4;")
         self._mcp_activity = QLabel()
         self._mcp_activity.setTextFormat(Qt.TextFormat.PlainText)
@@ -3156,8 +3171,11 @@ class MainWindow(QMainWindow):
             self._mcp_title.setText(tr("已请求紧急停止"))
             self._mcp_activity.setText(tr("MCP 已关闭。请现场确认设备状态后接管。"))
         elif self._mcp.initialized:
-            self._mcp_title.setText(tr("MCP 控制中") if self._mcp.bridge.allow_control
-                                    else tr("MCP 已连接 · 未授权实机控制"))
+            if self._mcp.bridge.allow_unverified_avoidance:
+                self._mcp_title.setText(tr("MCP 控制中 · 允许避障关闭或未知时双机移动"))
+            else:
+                self._mcp_title.setText(tr("MCP 控制中") if self._mcp.bridge.allow_control
+                                        else tr("MCP 已连接 · 未授权实机控制"))
             if self._mcp.player:
                 dance = self._mcp._dance_status()
                 self._mcp_progress.setRange(0, dance["duration_ms"])

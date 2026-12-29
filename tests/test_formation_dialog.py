@@ -1,3 +1,4 @@
+import math
 import os
 import unittest
 from concurrent.futures import Future
@@ -6,13 +7,13 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QDialog, QLabel
+from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QScrollArea
 
 import i18n
 from formation_dialog import FormationLayoutDialog, LocalAdjustmentDialog
-from formation_layout import PRESET_COLUMN, PRESET_GRID, PRESET_ROW, FormationSlot
+from formation_layout import PRESET_COLUMN, PRESET_GRID, PRESET_ROW, FormationSlot, plan_column_transition
 from go2_avoidance import AvoidanceState
 
 
@@ -21,16 +22,29 @@ class LocalAdjustmentDialogTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def show_request(self, *, straighten=True, reverse=False, enabled=False):
+    def show_request(self, *, straighten=True, reverse=False, enabled=False, compact=True,
+                     column=False, readings=None):
         sign = -1 if reverse else 1
-        current = (FormationSlot(0., -.67, sign * 6.) if straighten else
-                   FormationSlot(sign * .08, -.67 + sign * .006, 0.))
+        plan = None
+        if column:
+            current = FormationSlot(.06440518584 * sign, -.6681892293 * sign, 1.73486)
+            target = FormationSlot(.8 * sign, 0., 0.)
+            plan = plan_column_transition(current, target)
+            self.assertIsNotNone(plan)
+        elif not compact and not straighten:
+            current = FormationSlot(0., -.9, 12.)
+            target = FormationSlot(.9, 0., 0.)
+        else:
+            current = (FormationSlot(0., -.67, sign * 6.) if straighten else
+                       FormationSlot(sign * .08, -.67 + sign * .006, 0.))
+            target = FormationSlot(0., -.67, 0.)
         request = SimpleNamespace(
             robot_ids=("f", "r"), reference_id="r", current=current,
-            target=FormationSlot(0., -.67, 0.), straighten=straighten,
-            distance_m=0. if straighten else .080225, turn_deg=6. if straighten else 0.,
-            avoidance=(AvoidanceState(False, None, "error", timed_out=True),
-                       AvoidanceState(True, enabled, "verified" if enabled else "mismatch")),
+            target=target, straighten=straighten, column_plan=plan, compact=compact,
+            distance_m=math.hypot(target.forward_m - current.forward_m, target.left_m - current.left_m),
+            turn_deg=abs(target.yaw_deg - current.yaw_deg),
+            avoidance=readings or (AvoidanceState(False, None, "error", timed_out=True),
+                                   AvoidanceState(enabled, enabled, "verified")),
             decision=Future())
         dialog = LocalAdjustmentDialog(request, {"r": "设备甲", "f": "设备乙"})
         self.addCleanup(dialog.close)
@@ -66,7 +80,7 @@ class LocalAdjustmentDialogTests(unittest.TestCase):
             with self.subTest(reverse=reverse):
                 dialog, request = self.show_request(straighten=False, reverse=reverse, enabled=True)
                 text = " ".join(label.text() for label in dialog.findChildren(QLabel))
-                for part in ("同侧横排微调", "距目标 8.0 cm", "目标修正量", "已开启", *parts):
+                for part in ("同侧横排调整", "距目标 8.0 cm", "目标修正量", "已开启", *parts):
                     self.assertIn(part, text)
                 self.assertNotIn("向右转", text)
                 dialog._cancel_btn.click()
@@ -90,6 +104,105 @@ class LocalAdjustmentDialogTests(unittest.TestCase):
         text = " ".join(label.text() for label in dialog.findChildren(QLabel))
         for part in ("Align heading only", "turn left 6.0°", "Off", "Unknown (timeout)", "This time only"):
             self.assertIn(part, text)
+
+    def test_column_confirmation_covers_the_live_route_once(self):
+        self.addCleanup(i18n.set_language, i18n.get_language())
+        for lang in ("zh", "en"):
+            i18n.set_language(lang)
+            for reverse in (False, True):
+                with self.subTest(lang=lang, reverse=reverse):
+                    dialog, request = self.show_request(straighten=False, column=True, reverse=reverse)
+                    plan = request.column_plan
+                    self.assertIs(dialog._preview._transition, plan)
+                    self.assertEqual(dialog._preview._slots["f"], plan.path[-1])
+                    self.assertEqual(dialog._preview._slots["r"], FormationSlot(0., 0., 0.))
+                    text = " ".join(label.text() for label in dialog.findChildren(QLabel))
+                    if lang == "zh":
+                        expected = ("基准正后方 80 cm" if reverse else "基准正前方 80 cm",
+                                    "左侧 66.8 cm" if reverse else "右侧 66.8 cm",
+                                    "停稳复核", "虚线绕行", "仅本次路线有效")
+                        self.assertEqual(dialog._confirm_btn.text(), "确认全程换列")
+                    else:
+                        expected = ("80 cm directly behind" if reverse else "80 cm directly ahead",
+                                    "66.8 cm left" if reverse else "66.8 cm right",
+                                    "stop for checks", "dashed arc", "This route only")
+                        self.assertEqual(dialog._confirm_btn.text(), "Confirm entire route")
+                    for part in (*expected, "6.4 cm", "67.1 cm", "1.7°", "90 cm", "6 cm/s", "12 cm/s",
+                                 "5°/s", f"{plan.length_m * 100:.0f} cm"):
+                        self.assertIn(part, text)
+                    self.assertNotIn(f"{request.distance_m * 100:.1f} cm", text)
+                    self.assertTrue(dialog._cancel_btn.isDefault())
+                    self.assertFalse(dialog._confirm_btn.autoDefault())
+                    self.assertFalse(dialog._preview.grab().isNull())
+                    if reverse:
+                        QTest.keyClick(dialog._confirm_btn, Qt.Key.Key_Return)
+                        self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+                    else:
+                        dialog._confirm_btn.click()
+                        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+                    self.assertFalse(request.decision.done())
+
+    def test_ordinary_layout_shows_direct_distance_only_and_noncompact_alignment_stays_in_place(self):
+        for straighten in (False, True):
+            with self.subTest(straighten=straighten):
+                dialog, request = self.show_request(straighten=straighten, compact=False)
+                text = " ".join(label.text() for label in dialog.findChildren(QLabel))
+                self.assertIsNone(dialog._preview)
+                self.assertNotIn("同侧横排", text)
+                self.assertNotIn("预计行程", text)
+                self.assertIn("6 cm/s", text)
+                self.assertIn("5°/s", text)
+                if straighten:
+                    self.assertIn("原地调整", text)
+                    self.assertIn("向右转 6.0°", text)
+                    self.assertNotIn("直线距离", text)
+                else:
+                    self.assertIn("双机队形排布", text)
+                    self.assertIn("直线距离 127.3 cm", text)
+                    self.assertIn("前方 90.0 cm", text)
+                dialog._cancel_btn.click()
+                self.assertFalse(request.decision.done())
+
+    def test_short_screen_keeps_readbacks_above_the_plot_and_cancel_in_reach(self):
+        screen = SimpleNamespace(availableGeometry=lambda: QRect(0, 0, 533, 500))
+        with patch.object(LocalAdjustmentDialog, "screen", return_value=screen):
+            dialog, request = self.show_request(straighten=False, column=True)
+            scroll = dialog.findChild(QScrollArea)
+            self.assertIsNotNone(scroll)
+            self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+            labels = {label.text(): label for label in dialog.findChildren(QLabel)}
+            viewport = scroll.viewport()
+            for value in ("已关闭", "未知（超时）"):
+                cell = labels[value]
+                self.assertTrue(viewport.rect().contains(cell.mapTo(viewport, cell.rect().center())))
+            before = dialog._cancel_btn.mapTo(dialog, dialog._cancel_btn.rect().center())
+            scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+            self.app.processEvents()
+            self.assertTrue(dialog.rect().contains(before))
+            self.assertEqual(before, dialog._cancel_btn.mapTo(dialog, dialog._cancel_btn.rect().center()))
+            dialog._cancel_btn.click()
+            self.assertFalse(request.decision.done())
+
+    def test_avoidance_readbacks_distinguish_unverified_on_and_all_unknown_states(self):
+        self.addCleanup(i18n.set_language, i18n.get_language())
+        states = (
+            (AvoidanceState(False, True, "mismatch"), "开启（与请求不符，未核验）", "On (request mismatch, unverified)"),
+            (AvoidanceState(True, False, "mismatch"), "已关闭（与请求不符）", "Off (request mismatch)"),
+            (AvoidanceState(False, None, "pending"), "未知（等待读回）", "Unknown (pending)"),
+            (AvoidanceState(True, None, "unsupported"), "未知（不支持回读）", "Unknown (read-back unsupported)"),
+            (AvoidanceState(True, None, "error"), "未知", "Unknown"),
+            (AvoidanceState(True, None, "error", timed_out=True), "未知（超时）", "Unknown (timeout)"),
+        )
+        for state, zh, en in states:
+            for lang, result in (("zh", zh), ("en", en)):
+                with self.subTest(state=state, language=lang):
+                    i18n.set_language(lang)
+                    dialog, request = self.show_request(readings=(state, AvoidanceState(False, False, "verified")))
+                    labels = {label.text() for label in dialog.findChildren(QLabel)}
+                    self.assertIn(result, labels)
+                    self.assertNotIn("已开启" if lang == "zh" else "On", labels)
+                    dialog.reject()
+                    self.assertFalse(request.decision.done())
 
 
 class FormationDialogTests(unittest.TestCase):
@@ -263,6 +376,9 @@ class FormationDialogTests(unittest.TestCase):
                         self.assertIn("90 cm", dialog._route_summary.text())
                         self.assertIn("1.7°", dialog._route_summary.text())
                         self.assertIn("避障" if lang == "zh" else "avoidance", dialog._route_summary.text())
+                        self.assertIn("在本机确认" if lang == "zh" else "confirm the route locally",
+                                      dialog._route_summary.text().lower())
+                        self.assertNotIn("避障已开启", dialog._route_summary.text())
                         plan = dialog._preview._transition
                         self.assertEqual(plan.path[0], start)
                         self.assertEqual(plan.opening, FormationSlot(start.forward_m, side * .9, start.yaw_deg))

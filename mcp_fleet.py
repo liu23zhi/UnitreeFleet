@@ -34,6 +34,7 @@ _FORMATIONS = {"adjust_formation", "straighten_pair"}
 _MOTIONS = _FORMATIONS | {"drive_hold", "drive_distance"}
 _MIN_BRAKE_OBSERVATION_S = .65
 _UNSETTLED = "停后未取得连续稳定的双机反馈，请先停止保持并在现场核对站位。"
+_AVOIDANCE_REQUIRED = "两机避障未确认开启。请核对设备回读，或在本机 MCP 设置中单独授权本次双机移动。"
 _FORMATION_FAILURES = {
     "timeout": "调整超时，未确认到位",
     "stalled": "调整停滞，未确认到位",
@@ -210,11 +211,6 @@ def _clearance_error(slot):
             return (f"当前中心距 {distance:.3f} m。双机同向横排目标下限 {MIN_CENTER_CLEARANCE_M:.2f} m，"
                     "当前侧向净空或转向余量不足，仅可观测。请分开两机并重新校准。")
     return ""
-
-
-def _avoiding(manager, ids):
-    return all((avoid := manager.avoidance_state(rid)).status == "verified" and avoid.actual is True
-               for rid in ids)
 
 
 def _slot_difference(a, b):
@@ -408,9 +404,9 @@ async def _drive(manager, state, axes, deadline):
     try:
         while (remaining := deadline - time.monotonic()) > 0:
             if (manager._manual_hold_state is not state or not state.get("mcp_control")
-                    or not manager.motion_context_current(tickets) or not _avoiding(manager, ids)
+                    or not manager.motion_context_current(tickets) or not manager.mcp_avoidance_ready(ids, state)
                     or not manager.manual_relative_slots(ids, state["reference_id"])
-                    or state.get("pose_gap") or state.get("formation_spec")):
+                    or state.get("pose_gap") or state.get("paused") or state.get("formation_spec")):
                 raise ToolError("保持已变化，已停止移动请求")
             await manager._update_manual_hold_input(ids, axes, time.monotonic(), state, tickets)
             await asyncio.sleep(min(.05, remaining))
@@ -444,7 +440,7 @@ async def _drive_distance(manager, state, travel, publish):
             if travel.cancelled:
                 raise asyncio.CancelledError
             if (manager._manual_hold_state is not state or not state.get("mcp_control")
-                    or not _avoiding(manager, ids) or state.get("paused") or state.get("formation_spec")
+                    or not manager.mcp_avoidance_ready(ids, state) or state.get("paused") or state.get("formation_spec")
                     or state["calibration"][1] != transforms
                     or not manager.manual_relative_slots(ids, travel.reference)):
                 raise ToolError("保持、避障或校准已变化，定距移动已中止")
@@ -494,9 +490,10 @@ async def _drive_distance(manager, state, travel, publish):
 
 
 class FleetControl:
-    def __init__(self, window, *, on_task=None):
+    def __init__(self, window, *, on_task=None, allow_unverified_avoidance=None):
         self.window = window
         self._on_task = on_task
+        self._allow_unverified_avoidance = allow_unverified_avoidance
         self.manager = window._manager
         self.panel = window._control_panel
         self.devices = window._list_panel
@@ -606,13 +603,15 @@ class FleetControl:
     def _verify_start(self):
         ref, follower = self.pair
         ids = self.devices._selected_ids()
-        report = self._measurement(ids)
-        if report is None:
-            return  # Operator supplied a new local calibration.
         state = self.manager._manual_hold_state
         slots = self.manager.manual_relative_slots(ids, ref)
         if not slots or not state or not state.get("mcp_control"):
             raise ToolError("保持启动时未获得新鲜双机位姿")
+        if not self.manager.mcp_avoidance_ready(ids, state):
+            raise ToolError("保持启动期间避障状态已变化，请在本机确认")
+        report = self._measurement(ids)
+        if report is None:
+            return  # Operator supplied a new local calibration.
         expected = FormationSlot(**report["slot"])
         if ref != report["reference_id"]:
             # Invert the full planar transform when swapping leader/follower.
@@ -741,7 +740,7 @@ class FleetControl:
             return activity.get(self.last_task["name"], "adjusting"), state, slot
         if (_clearance_error(slot) or self._local_active() or state.get("formation_spec") or state.get("paused")
                 or state.get("stop_failed") or state.get("hold_error") or state.get("mcp_unsettled")
-                or state.get("input") or state.get("moving") or not _avoiding(self.manager, ids)
+                or state.get("input") or state.get("moving") or not self.manager.mcp_avoidance_ready(ids, state)
                 or any(r.needs_recovery for r in state["robots"])
                 or any(pub.channel.readyState != "open" for pub in state["pubs"].values())
                 or self._calibration_problem(ids)):
@@ -875,10 +874,19 @@ class FleetControl:
                 raise ToolError(problem)
             if not manager.can_hold_manual_relative_position(ids):
                 raise ToolError("请先校准当前双机")
-            if not _avoiding(manager, ids):
-                raise ToolError("请先确认两机避障已开启，并刷新避障状态")
+            # Only an opt-in at hold creation can relax the read-back check.
+            # The exact pair object expires on stop, takeover or a new hold,
+            # even when the same two robot IDs are selected again.
+            allowed = self._allow_unverified_avoidance
+            grant = None
+            if callable(allowed) and allowed() is True:
+                def grant():
+                    return self.pair is pair and allowed() is True
+            elif not manager.mcp_avoidance_ready(ids):
+                raise ToolError(_AVOIDANCE_REQUIRED)
             panel._input_context = None
-            panel._manual_hold_future = manager.start_manual_relative_position_hold(ids, ref, mcp_control=True)
+            panel._manual_hold_future = manager.start_manual_relative_position_hold(
+                ids, ref, mcp_control=True, mcp_avoidance_grant=grant)
             self.pair = pair
             with QSignalBlocker(panel._manual_hold_check):
                 panel._manual_hold_check.setChecked(True)
@@ -888,8 +896,8 @@ class FleetControl:
 
         if pair != self.pair:
             raise ToolError("需要由 MCP 保持的同一对设备")
-        if not _avoiding(manager, ids):
-            raise ToolError("请先确认两机避障已开启，并刷新避障状态")
+        if not manager.mcp_avoidance_ready(ids, manager._manual_hold_state):
+            raise ToolError(_AVOIDANCE_REQUIRED)
         mode, state, current = self._hold(ids)
         if state and state.get("mcp_unsettled"):
             raise ToolError(_UNSETTLED)

@@ -330,6 +330,55 @@ class FleetControlTests(unittest.TestCase):
                     with self.assertRaises(ToolError):
                         self.call(name, args)
 
+    def test_strict_hold_rechecks_avoidance_after_initial_telemetry(self):
+        self.calibrate()
+        self.call("start_hold", PAIR)
+        self.avoidance.return_value = AvoidanceState(status="error")
+        self.wait_until(lambda: not self.control.busy() and self.manager._manual_hold_state is None)
+        self.assertEqual(self.control.last_task["status"], "failed")
+        self.assertIn("避障", self.control.last_task["message"])
+        self.assertFalse(any(self._joystick(rid) for rid in "ab"))
+
+    def test_unverified_grant_expires_with_exact_pair_and_cannot_be_added_mid_hold(self):
+        enabled = True
+        self.control._allow_unverified_avoidance = lambda: enabled
+        self.avoidance.return_value = AvoidanceState(status="unsupported")
+        self.start_hold()
+        state = self.manager._manual_hold_state
+        grant = state["mcp_avoidance_grant"]
+        self.assertTrue(grant())
+        self.assertFalse(self.manager.mcp_avoidance_ready(["outside"], state))
+        self.assertTrue(self.manager.mcp_avoidance_ready(["b", "a"], state))
+        enabled = False
+        self.assertEqual(self.call("fleet_status", {})["hold"], "blocked")
+        for name, args in MOTION_CALLS:
+            with self.assertRaisesRegex(ToolError, "避障"):
+                self.call(name, args)
+        self.call("stop", {})
+        self.wait_until(lambda: self.manager._manual_hold_state is None)
+        self.avoidance.return_value = AvoidanceState(True, True, "verified")
+        self.start_hold()
+        enabled = True
+        self.avoidance.return_value = AvoidanceState(status="error")
+        self.assertFalse(grant())
+        self.assertEqual(self.call("fleet_status", {})["hold"], "blocked")
+        self.assertFalse(any(self._joystick(rid) for rid in "ab"))
+
+    def test_unverified_grant_cannot_override_pause_or_lost_telemetry(self):
+        self.control._allow_unverified_avoidance = lambda: True
+        self.avoidance.return_value = AvoidanceState(False, False, "verified")
+        self.start_hold()
+        with patch.object(self.manager, "manual_relative_slots", return_value=None):
+            for name, args in MOTION_CALLS:
+                with self.assertRaises(ToolError):
+                    self.call(name, args)
+        self.call("drive_hold", dict(DRIVE, duration_ms=800))
+        self.wait_until(lambda: all(self._joystick(rid) for rid in "ab"))
+        self.manager.set_relative_position_hold_paused("manual", "a", True).result(1)
+        self.wait_until(lambda: all(not any(self._joystick(rid)[-1].values()) for rid in "ab"))
+        self.wait_until(lambda: not self.control.job)
+        self.assertEqual(self.control.last_task["status"], "failed")
+
     def test_straighten_is_bounded_and_uses_current_positions_with_avoidance(self):
         from formation_layout import FormationSlot
         with self.assertRaises(ToolError):

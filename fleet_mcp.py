@@ -10,7 +10,7 @@ from mcp_dance_schema import DANCE_TOOLS, FILENAME, MAX_TRACKS
 
 DIRECTORY = Path(os.environ.get("UNITREE_MCP_DIR", Path.home() / ".unitree_multicontrol"))
 PORT = 18765
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.5.0"
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_BYTES = 65536
 OFFLINE = "请先启动 MultiRobotApp.py 并在主窗口开启 MCP。"
@@ -37,7 +37,7 @@ PAIR = {"reference_id": TEXT, "follower_id": TEXT}
 ROBOT_IDS = {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 128,
              "uniqueItems": True}
 TOOLS = [
-    tool("fleet_status", "查看连接、版本、电量、避障、保持与逐机位移。last_motion 保留制动和双路足力观测，机器人有 last_manual_stick 时可对照手动输入。机身晃动也会改变里程计。"),
+    tool("fleet_status", "查看连接、版本、电量、避障、保持与逐机位移。allow_unverified_avoidance 表示本次服务的双机移动授权，实际避障见 robots[].avoidance。last_motion 保留制动和双路足力观测，机器人有 last_manual_stick 时可对照手动输入。机身晃动也会改变里程计。"),
     tool("list_presets", "列出已保存的配置名及设备顺序、名称和类型，不返回连接凭据。"),
     tool("save_preset", "按给定顺序将设备列表中指定的机器人保存为配置，直接覆盖同名配置。不会连接或移动。", name_in_app=TEXT, robot_ids=ROBOT_IDS),
     tool("update_preset", "离线修改已有配置的名称或各位置的设备名，直接覆盖。robot_names 须按 list_presets 的顺序提供全部名称，保留原连接信息。",
@@ -51,7 +51,7 @@ TOOLS = [
          follower_side={"type": "string", "enum": ["left", "right"]},
          capture_ms={"type": "integer", "minimum": 4500, "maximum": 12000,
                      "description": "每台每轮静止采集时长，毫秒。不传时最多 9000，新增点充足时提前结束。"}),
-    tool("start_hold", "在已校准的选中双机上启动相对位置保持，等待 fleet_status 显示就绪。", **PAIR),
+    tool("start_hold", "在已校准的选中双机上启动相对位置保持，等待 fleet_status 显示就绪。默认要求两机避障均已确认开启，只有本机 MCP 设置能授予本次服务例外。", **PAIR),
     tool("straighten_pair", "实机运动：保持当前站位，仅把跟随机朝向对齐基准机。仅限已就绪的 MCP 保持，要求转向净空充足且偏航差不超过 10°。", **PAIR),
     tool("adjust_formation", "实机运动：相对基准机微调跟随机目标，前、左为正，米/度。仅限 MCP 保持中，每次最多 20 cm、10°。同向横排下限 40 cm，近距禁止换侧。", **PAIR,
          forward_m=number(10), left_m=number(10), yaw_deg=number(180)),

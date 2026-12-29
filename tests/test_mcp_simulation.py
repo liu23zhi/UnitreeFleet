@@ -19,6 +19,7 @@ from backend import RTC_TOPIC, SPORT_CMD, ConfigManager
 from main_window import MainWindow
 from mcp_bridge import LocalBridge
 from mcp_dance import DanceLibrary
+from mcp_settings import MCPSettingsDialog
 
 
 class SimulationTests(unittest.TestCase):
@@ -382,6 +383,90 @@ class SimulationTests(unittest.TestCase):
         self.assertTrue(all(not any(r.sticks()[-1].values()) for r in self.pair.robots))
         with self.assertRaises(fleet_mcp.ToolError):
             self.call("drive_distance", **self.args, forward_m=.10)
+
+    def _start_with_avoidance_permission(self):
+        self.window._mcp.shutdown()
+        self.window._mcp_btn.click()
+        dialog = self.window.findChild(MCPSettingsDialog)
+        self.assertIn(fleet_mcp.SERVER_VERSION, dialog.windowTitle())
+        self.assertFalse(dialog._allow_unverified_avoidance.isChecked())
+        dialog._control.setChecked(True)
+        dialog._allow_unverified_avoidance.click()
+        dialog._apply.click()
+        self.call("select_pair", **self.args)
+        a, b = self.pair.robots
+        self.manager.set_avoidance(a.id, False).result(1.)
+        session = self.manager.get_robot(b.id)._avoidance_session
+        with patch.object(session, "_request", side_effect=TimeoutError()):
+            self.assertTrue(self.manager.refresh_avoidance(b.id).result(1.).timed_out)
+        initial = [self.manager.avoidance_state(r.id) for r in self.pair.robots]
+        self.start()
+        status = self.call("fleet_status")
+        self.assertTrue(status["allow_unverified_avoidance"])
+        self.assertEqual({r["id"]: r["avoidance"]["actual"] for r in status["robots"]},
+                         {a.id: False, b.id: None})
+        return initial
+
+    def test_session_opt_in_covers_all_pair_motions_without_writing_avoidance(self):
+        initial = self._start_with_avoidance_permission()
+        a, b = self.pair.robots
+        grant = self.manager._manual_hold_state["mcp_avoidance_grant"]
+        self.assertTrue(grant())
+        with self.assertRaises(fleet_mcp.ToolError):
+            self.call("adjust_formation", **self.args, forward_m=0., left_m=1.2, yaw_deg=0.)
+        self.call("straighten_pair", **self.args)
+        turn = self.wait_task("straighten_pair")
+        self.assertLessEqual(abs(turn["slot"]["yaw_deg"]), 1.5)
+        self.call("adjust_formation", **self.args, forward_m=-.038, left_m=.663, yaw_deg=0.)
+        move = self.wait_task("adjust_formation")
+        self.assertAlmostEqual(move["slot"]["left_m"], .663, delta=.02)
+        self.call("drive_hold", **self.args, forward_mps=.06, left_mps=0., duration_ms=300)
+        drive = self.wait_task("drive_hold")
+        self.assertTrue(all(r["packets"] > 0 for r in drive["last_motion"]["robots"].values()))
+        self.call("drive_distance", **self.args, forward_m=.06)
+        travel = self.wait_task("drive_distance")
+        self.assertEqual(travel["travel"]["phase"], "completed")
+        self.assertTrue(all(not any(r.sticks()[-1].values()) for r in (a, b)))
+        self.assertTrue(all(self.manager.avoidance_state(r.id) is s for r, s in zip((a, b), initial)))
+        self.assertFalse(a.avoidance)
+        self.window._mcp_takeover.click()
+        self.assertFalse(grant())
+        until = time.monotonic() + 1.
+        while self.manager._manual_hold_state is not None and time.monotonic() < until:
+            self.app.processEvents()
+            time.sleep(.01)
+        self.assertIsNone(self.manager._manual_hold_state)
+        self.window._mcp.bridge.start(allow_control=True)
+        self.call("select_pair", **self.args)
+        self.assertFalse(self.call("fleet_status")["allow_unverified_avoidance"])
+        with self.assertRaisesRegex(fleet_mcp.ToolError, "避障"):
+            self.call("start_hold", **self.args)
+
+    def test_emergency_stop_revokes_override_and_stops_active_pair(self):
+        self._start_with_avoidance_permission()
+        grant = self.manager._manual_hold_state["mcp_avoidance_grant"]
+        self.call("drive_hold", **self.args, forward_mps=.06, left_mps=0., duration_ms=800)
+        self.until(lambda s: all(r.sticks() and any(r.sticks()[-1].values()) for r in self.pair.robots))
+        self.window._mcp_estop.click()
+        self.assertFalse(grant())
+        self.assertFalse(self.window._mcp.bridge.is_listening())
+        deadline = time.monotonic() + 2.
+        while time.monotonic() < deadline and self.manager._manual_hold_state is not None:
+            self.app.processEvents()
+            time.sleep(.01)
+        self.assertIsNone(self.manager._manual_hold_state)
+        for r in self.pair.robots:
+            self.assertFalse(any(r.sticks()[-1].values()))
+        self.assertFalse(self.pair.leader.avoidance)
+
+    def test_opt_in_does_not_allow_motion_after_feedback_loss(self):
+        self._start_with_avoidance_permission()
+        self.call("drive_distance", **self.args, forward_m=.1)
+        self.until(lambda s: self.pair.leader.x > .005)
+        self.pair.follower.feedback = False
+        self.wait_task("drive_distance", "failed")
+        self.assertTrue(all(not any(r.sticks()[-1].values()) for r in self.pair.robots))
+        self.assertFalse(self.pair.leader.avoidance)
 
     def test_delayed_pair_reaches_target_when_both_make_progress(self):
         for robot in self.pair.robots:

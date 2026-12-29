@@ -32,6 +32,7 @@ class MCPSettingsDialog(QDialog):
         self.setStyleSheet("""
             QDialog, QScrollArea, QWidget#addressPanel { background: #1e1e2e; }
             QLabel, QCheckBox { color: #cdd6f4; }
+            QCheckBox:disabled { color: #9399b2; }
             QPushButton, QLineEdit, QSpinBox { background: #313244; color: #cdd6f4;
                 border: 1px solid #45475a; border-radius: 4px; padding: 6px; }
             QPushButton:hover { background: #45475a; }
@@ -49,6 +50,9 @@ class MCPSettingsDialog(QDialog):
         self._refresh.clicked.connect(self._refresh_urls)
         header.addWidget(self._refresh)
         layout.addLayout(header)
+        self._avoidance_status = QLabel()
+        self._avoidance_status.setWordWrap(True)
+        layout.addWidget(self._avoidance_status)
         self._addresses = QScrollArea()
         self._addresses.setFrameShape(QFrame.Shape.NoFrame)
         self._addresses.setWidgetResizable(True)
@@ -75,6 +79,9 @@ class MCPSettingsDialog(QDialog):
         layout.addLayout(form)
         self._control = QCheckBox(tr("允许实机控制和写入设备配置（仅本次）"))
         layout.addWidget(self._control)
+        self._allow_unverified_avoidance = QCheckBox()
+        self._allow_unverified_avoidance.setToolTip(tr("请先允许实机控制。关闭 MCP 或本地接管后，此授权失效。"))
+        layout.addWidget(self._allow_unverified_avoidance)
         hint = QLabel(tr("请先复制地址和令牌。客户端初始化成功后，界面只保留「接管」和「紧急停止」。"))
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#a6adc8;")
@@ -102,6 +109,8 @@ class MCPSettingsDialog(QDialog):
             button.setAutoDefault(False)
         self._auth.toggled.connect(self._update_warning)
         self._network.toggled.connect(self._update_warning)
+        self._control.toggled.connect(self._update_permissions)
+        self._allow_unverified_avoidance.toggled.connect(self._update_warning)
         bridge.changed.connect(self._sync)
         self._sync()
 
@@ -115,11 +124,25 @@ class MCPSettingsDialog(QDialog):
             self._status.setText(tr("MCP 已开启") + f"  ·  {host}:{bound_port}")
         else:
             self._status.setText(tr("MCP 已关闭"))
+        self._avoidance_status.setVisible(active)
+        if bridge.allow_unverified_avoidance:
+            self._avoidance_status.setText(tr("当前服务允许在避障关闭或未知时进行双机移动。"))
+            self._avoidance_status.setStyleSheet("color:#fab387;font-weight:bold;")
+        else:
+            self._avoidance_status.setText(tr("当前服务未授权在避障关闭或未知时进行双机移动。"))
+            self._avoidance_status.setStyleSheet("color:#a6adc8;")
         self._refresh.setVisible(bridge.lan)
         self._stop.setVisible(active)
         self._apply.setText(tr("应用并重启 MCP") if active else tr("开启 MCP"))
         self._copy_token.setVisible(active and auth)
         self._control.setChecked(bridge.allow_control)
+        # This box grants permission for exactly one launch. Display the
+        # running listener's state separately so a restart cannot inherit it.
+        self._allow_unverified_avoidance.setText(
+            tr("避障关闭或未知时仍允许双机移动（仅下次启动）") if active
+            else tr("避障关闭或未知时仍允许双机移动（仅本次）"))
+        self._allow_unverified_avoidance.setChecked(False)
+        self._update_permissions()
         self._auth.setChecked(auth)
         self._token.clear()
         self._network.setChecked(lan)
@@ -147,9 +170,17 @@ class MCPSettingsDialog(QDialog):
         self._addresses.setVisible(bool(urls))
         self.adjustSize()
 
+    def _update_permissions(self):
+        enabled = self._control.isChecked()
+        self._allow_unverified_avoidance.setEnabled(enabled)
+        if not enabled:
+            self._allow_unverified_avoidance.setChecked(False)
+
     def _update_warning(self):
         self._token.setEnabled(self._auth.isChecked())
         notes = []
+        if self._bridge.allow_unverified_avoidance or self._allow_unverified_avoidance.isChecked():
+            notes.append(tr("此授权不会更改设备避障开关。请确认路线畅通，全程现场看护并准备紧急停止。"))
         if self._bridge.is_listening():
             notes.append(tr("应用更新或关闭 MCP 会停止 MCP 任务。"))
         if self._network.isChecked():
@@ -171,13 +202,16 @@ class MCPSettingsDialog(QDialog):
             QMessageBox.warning(self, self.windowTitle(), tr("关闭 MCP 时出错，请检查服务状态。"))
 
     def _enable(self):
+        allow_unverified = self._control.isChecked() and self._allow_unverified_avoidance.isChecked()
+        self._allow_unverified_avoidance.setChecked(False)
         token = self._token.text() if self._auth.isChecked() else ""
         if token and not valid_token(token):
             QMessageBox.warning(self, self.windowTitle(),
                                 tr("请输入 32 至 256 位 Bearer 令牌，或留空。"))
             return
         options = dict(lan=self._network.isChecked(), port=self._port.value(), require_token=self._auth.isChecked(),
-                       token=token, allow_control=self._control.isChecked())
+                       token=token, allow_control=self._control.isChecked(),
+                       allow_unverified_avoidance=allow_unverified)
         try:
             if self._bridge.is_listening():
                 self._stop_callback()

@@ -28,6 +28,7 @@ _ROW_YAW_LIMIT = math.radians(ROW_YAW_LIMIT_DEG)
 _ROW_RESERVE_M = .02
 CLOSE_SPEED_MPS = .06
 CLOSE_YAW_RATE = math.radians(5.)
+COLUMN_ORBIT_SPEED_MPS = .12
 _COLUMN_OPENING_M = .90
 _COLUMN_ARC_STEP = math.radians(10.)
 
@@ -385,6 +386,7 @@ __all__ = [
     "DEFAULT_SPACING_M",
     "CLOSE_SPEED_MPS",
     "CLOSE_YAW_RATE",
+    "COLUMN_ORBIT_SPEED_MPS",
     "ROW_YAW_LIMIT_DEG",
     "compact_path_ok",
     "compact_commands",
